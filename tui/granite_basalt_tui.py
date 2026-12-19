@@ -22,6 +22,7 @@ import re
 import select
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -30,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -127,6 +129,18 @@ class Theme:
         self.input_border = rgb_fg(self.c["primary"])
         self.input_marker = rgb_bg(ib) + BOLD + rgb_fg(self.c["secondary"])
         self.input_reset = RESET + rgb_fg(contrast_fg(ib))
+        # Markdown/assistant content surface: slightly different from the transcript background.
+        mb = tuple(min(255, c + 9) for c in self.c["bg"])
+        mb = (mb[0], min(255, mb[1] + 4), min(255, mb[2] + 10))
+        self.md_bg = rgb_bg(mb)
+        self.md_fg = rgb_fg(contrast_fg(mb))
+        self.md_dim = rgb_fg(self.c["dim"])
+        self.md_accent = rgb_fg(self.c["accent"])
+        self.md_code = rgb_fg(self.c["code"])
+        self.md_ok = rgb_fg(self.c["ok"])
+        # Blinking thick blue block cursor drawn inside the input box.
+        self.cursor_bg = rgb_bg((46, 132, 235))
+        self.cursor_fg = BOLD + rgb_fg((255, 255, 255))
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +186,12 @@ def default_config() -> dict:
         "permission_mode": "approve",
         "agent": "build",
         "pricing": {},
+        # Infinite context (host-side active context + persistent memory)
+        "max_active_tokens": 24000,
+        "preserve_recent_messages": 10,
+        "memory_inject": True,
+        "memory_results": 6,
+        "auto_compact": True,
     }
 
 
@@ -215,7 +235,9 @@ COMMANDS = [
     {"name": "copy-fence", "aliases": [], "args": "", "desc": "Copy the last final answer inside a fenced code block"},
     {"name": "new", "aliases": [], "args": "", "desc": "Start a new session"},
     {"name": "clear", "aliases": [], "args": "", "desc": "Clear the conversation and screen"},
-    {"name": "compact", "aliases": [], "args": "", "desc": "Compact the conversation context (keep recent turns)"},
+    {"name": "compact", "aliases": [], "args": "", "desc": "Compact the conversation context (keep recent turns; originals stay in memory DB)"},
+    {"name": "memory", "aliases": ["memories"], "args": "[query]", "desc": "Inspect or search persistent long-term memory (SQLite/FTS5)"},
+    {"name": "context", "aliases": [], "args": "", "desc": "Inspect active context usage, memory DB and compaction status"},
     {"name": "init", "aliases": [], "args": "", "desc": "Ask the agent to create an AGENTS.md guide for this project"},
     {"name": "review", "aliases": [], "args": "[commit|branch|pr]", "desc": "Ask the agent to review current git changes"},
     {"name": "stats", "aliases": [], "args": "", "desc": "Show session tokens, speed, cost, model, agent and permission mode"},
@@ -347,6 +369,58 @@ def word_wrap(text: str, width: int, prefix: str = "", subsequent: str | None = 
     return out
 
 
+def word_left_index(text: str, cursor: int) -> int:
+    i = max(0, min(cursor, len(text)))
+    while i > 0 and text[i - 1].isspace():
+        i -= 1
+    while i > 0 and not text[i - 1].isspace():
+        i -= 1
+    return i
+
+
+def word_right_index(text: str, cursor: int) -> int:
+    i = max(0, min(cursor, len(text)))
+    n = len(text)
+    while i < n and text[i].isspace():
+        i += 1
+    while i < n and not text[i].isspace():
+        i += 1
+    return i
+
+
+def wrap_input_with_cursor(text: str, width: int, cursor: int) -> tuple[list[str], int, int]:
+    """Wrap the multi-line prompt into display lines and return the cursor's (line, col)."""
+    width = max(4, width)
+    cursor = max(0, min(cursor, len(text)))
+    lines: list[str] = [""]
+    line = 0
+    col = 0
+    cur_line = cur_col = None
+    for idx, ch in enumerate(text):
+        if idx == cursor:
+            cur_line, cur_col = line, col
+        if ch == "\n":
+            line += 1
+            lines.append("")
+            col = 0
+            continue
+        if col >= width:
+            line += 1
+            lines.append("")
+            col = 0
+        lines[line] += ch
+        col += 1
+    if cursor >= len(text):
+        if col >= width:
+            line += 1
+            lines.append("")
+            col = 0
+        cur_line, cur_col = line, col
+    if cur_line is None:
+        cur_line, cur_col = line, col
+    return lines, cur_line, cur_col
+
+
 # ---------------------------------------------------------------------------
 # Transcript items
 # ---------------------------------------------------------------------------
@@ -418,6 +492,134 @@ def discover_skills(cwd: Path) -> list[Skill]:
 
 
 # ---------------------------------------------------------------------------
+# Persistent memory (host-side infinite context): SQLite + FTS5, stdlib only
+# ---------------------------------------------------------------------------
+class MemoryStore:
+    """Stores original messages and compaction summaries forever; retrieval uses FTS5
+    (fallback LIKE).  KV cache / model attention stays the inference engine's job."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path or (config_dir() / "memory.db")
+        self.lock = threading.Lock()
+        self.fts = False
+        try:
+            self.conn = sqlite3.connect(str(self.path), timeout=5.0, check_same_thread=False)
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS memories ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT, role TEXT, content TEXT, created REAL)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_conv ON memories(conversation)")
+            try:
+                self.conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content)")
+                self.fts = True
+            except Exception:
+                self.fts = False
+            self.conn.commit()
+        except Exception:
+            self.conn = None
+
+    def add(self, conversation: str, role: str, content: str):
+        content = (content or "").strip()
+        if not content or self.conn is None:
+            return
+        if len(content) > 20000:
+            content = content[:20000] + "\n...[truncated]"
+        try:
+            with self.lock:
+                cur = self.conn.execute(
+                    "INSERT INTO memories(conversation, role, content, created) VALUES(?,?,?,?)",
+                    (conversation or "", role, content, time.time()))
+                if self.fts:
+                    self.conn.execute("INSERT INTO memories_fts(rowid, content) VALUES(?,?)", (cur.lastrowid, content))
+                self.conn.commit()
+        except Exception:
+            pass
+
+    def _tokens(self, query: str) -> list[str]:
+        words = re.findall(r"[\w\u00c0-\u024f]{3,}", (query or "").lower(), flags=re.UNICODE)
+        seen, out = set(), []
+        for w in words:
+            if w not in seen:
+                seen.add(w)
+                out.append(w)
+            if len(out) >= 12:
+                break
+        return out
+
+    def search(self, query: str, limit: int = 6) -> list[dict]:
+        if self.conn is None:
+            return []
+        toks = self._tokens(query)
+        if not toks:
+            return []
+        rows = []
+        try:
+            with self.lock:
+                if self.fts:
+                    fts_q = " OR ".join('"' + t.replace('"', '""') + '"' for t in toks)
+                    cur = self.conn.execute(
+                        "SELECT m.role, m.content, m.created, m.conversation FROM memories_fts f "
+                        "JOIN memories m ON m.id = f.rowid WHERE memories_fts MATCH ? "
+                        "ORDER BY bm25(memories_fts) LIMIT ?", (fts_q, int(limit)))
+                    rows = cur.fetchall()
+                if not rows:
+                    like = " OR ".join(["lower(content) LIKE ?"] * len(toks))
+                    cur = self.conn.execute(
+                        f"SELECT role, content, created, conversation FROM memories WHERE {like} "
+                        "ORDER BY created DESC LIMIT ?", [f"%{t}%" for t in toks] + [int(limit)])
+                    rows = cur.fetchall()
+        except Exception:
+            try:
+                with self.lock:
+                    like = " OR ".join(["lower(content) LIKE ?"] * len(toks))
+                    rows = self.conn.execute(
+                        f"SELECT role, content, created, conversation FROM memories WHERE {like} "
+                        "ORDER BY created DESC LIMIT ?", [f"%{t}%" for t in toks] + [int(limit)]).fetchall()
+            except Exception:
+                rows = []
+        return [{"role": r[0], "content": r[1], "created": r[2], "conversation": r[3]} for r in rows]
+
+    def latest(self, limit: int = 10) -> list[dict]:
+        if self.conn is None:
+            return []
+        try:
+            with self.lock:
+                rows = self.conn.execute(
+                    "SELECT role, content, created FROM memories ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+            return [{"role": r[0], "content": r[1], "created": r[2]} for r in rows]
+        except Exception:
+            return []
+
+    def stats(self) -> dict:
+        if self.conn is None:
+            return {"count": 0, "conversations": 0, "fts": False, "path": str(self.path)}
+        try:
+            with self.lock:
+                count = self.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+                convs = self.conn.execute("SELECT COUNT(DISTINCT conversation) FROM memories").fetchone()[0]
+            return {"count": int(count), "conversations": int(convs), "fts": self.fts, "path": str(self.path)}
+        except Exception:
+            return {"count": 0, "conversations": 0, "fts": self.fts, "path": str(self.path)}
+
+    def format_context_block(self, hits: list[dict]) -> str:
+        if not hits:
+            return ""
+        lines = ["Relevant long-term memory from previous conversations "
+                 "(retrieved by keyword search; use only if relevant, and prefer current workspace files):"]
+        for h in hits:
+            content = " ".join(str(h["content"]).split())
+            if len(content) > 420:
+                content = content[:420] + "…"
+            age = time.strftime("%Y-%m-%d", time.localtime(h.get("created") or time.time()))
+            lines.append(f"- [{h.get('role', '?')} · {age}] {content}")
+        return "\n".join(lines) + "\n"
+
+    def context_block(self, query: str, limit: int = 6) -> str:
+        return self.format_context_block(self.search(query, limit))
+
+
+# ---------------------------------------------------------------------------
 # HTTP helpers
 # ---------------------------------------------------------------------------
 def normalize_base(url: str) -> str:
@@ -467,7 +669,7 @@ def fetch_model_ids(base_url: str, api_key: str = "", timeout: float = 4.0) -> l
     return uniq
 
 
-def read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_reason, on_meta=None):
+def read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_reason, on_meta=None, on_progress=None):
     """Read an OpenAI chat/completions SSE response.  Returns nothing; mutates
     tool call fragments via callbacks and forwards usage/timings via on_meta."""
     content_type = (resp.headers.get("Content-Type") or "").lower()
@@ -510,6 +712,8 @@ def read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_rea
             raise RuntimeError(err.get("message", str(err)) if isinstance(err, dict) else str(err))
         if on_meta is not None and (data.get("usage") is not None or data.get("timings") is not None):
             on_meta(data.get("usage"), data.get("timings"))
+        if on_progress is not None and isinstance(data.get("prompt_progress"), dict):
+            on_progress(data["prompt_progress"])
         for ch in data.get("choices") or []:
             delta = ch.get("delta") or {}
             rc = delta.get("reasoning_content")
@@ -1208,7 +1412,8 @@ def kill_process_tree(proc: subprocess.Popen | None):
 # ---------------------------------------------------------------------------
 # Agent worker
 # ---------------------------------------------------------------------------
-def build_system_prompt(cwd: str, skills: list[Skill], effort: str, agent_id: str = "build") -> str:
+def build_system_prompt(cwd: str, skills: list[Skill], effort: str, agent_id: str = "build",
+                        memory_block: str = "") -> str:
     skill_lines = "\n".join(f"- {s.name}: {s.description}" for s in skills) or "- (none installed)"
     agent_rules = {
         "build": "You are the Build agent. You may inspect files, edit code, run commands, browse the web and load skills.",
@@ -1223,13 +1428,21 @@ def build_system_prompt(cwd: str, skills: list[Skill], effort: str, agent_id: st
         "give a clear final answer in Markdown; it will be shown in a copyable Final Answer card.\n"
         f"Reasoning mode: {effort}.\n"
         f"Available skills (use the skill tool to load one):\n{skill_lines}\n"
+        + (("\n" + memory_block) if memory_block else "")
     )
 
 
 def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_prompt: str, model: str,
                  base_url: str, api_key: str, cfg: dict, cancel_event: threading.Event, skills: list[Skill],
-                 cwd: str):
+                 cwd: str, memory_block: str = ""):
     history = json.loads(json.dumps(history))  # copy
+    if memory_block and history:
+        # Insert before the newest user turn and keep it in the returned history so the next request's
+        # prefix (system + old memory + old turns) stays identical for the engine's prompt cache.
+        idx = len(history) - 1
+        while idx > 0 and history[idx].get("role") != "user":
+            idx -= 1
+        history.insert(idx, {"role": "system", "content": memory_block})
     effort = cfg.get("reasoning_effort", "none")
     perm_mode = cfg.get("permission_mode", "approve")
     agent_id = cfg.get("agent", "build")
@@ -1255,6 +1468,8 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
             if effort and effort != "default":
                 payload["reasoning_effort"] = effort
             payload["chat_template_kwargs"] = {"enable_thinking": effort not in ("none", "off", "")}
+            if is_local_base(base_url):
+                payload["return_progress"] = True
             data = json.dumps(payload).encode("utf-8")
             headers = http_headers(api_key, "text/event-stream")
             headers["Content-Type"] = "application/json"
@@ -1268,19 +1483,53 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
             meta: dict = {}
             req_t0 = time.time()
             first_tok = {"t": None}
+            live = {"last": 0.0, "chars": 0, "prefill": None}
+
+            def emit_live(now, decode_tps=None, approx_completion=0):
+                if now - live["last"] < 0.35:
+                    return
+                live["last"] = now
+                ui_queue.put(("live_metrics", gen, live["prefill"], decode_tps, approx_completion))
+
+            def live_decode(now):
+                if first_tok["t"] is None or live["chars"] <= 0:
+                    return None
+                dt = now - first_tok["t"]
+                if dt < 0.15:
+                    return None
+                return (live["chars"] / 4.0) / dt
+
+            def on_progress(p):
+                try:
+                    processed = int(p.get("processed") or 0)
+                    cache = int(p.get("cache") or 0)
+                    ms = float(p.get("time_ms") or 0)
+                except Exception:
+                    return
+                if ms > 0:
+                    read = max(0, processed - cache)
+                    rate = (read if read > 0 else processed) / (ms / 1000.0)
+                    if rate > 0:
+                        live["prefill"] = rate
+                        emit_live(time.time(), None, 0)
 
             def on_delta(kind, text):
+                now = time.time()
                 if first_tok["t"] is None and text:
-                    first_tok["t"] = time.time()
+                    first_tok["t"] = now
+                live["chars"] += len(text or "")
                 if kind == "content":
                     content_parts.append(text)
                 else:
                     reasoning_parts.append(text)
                 ui_queue.put(("delta", gen, kind, text))
+                emit_live(now, live_decode(now), max(1, int(live["chars"] / 4)))
 
             def on_tool_delta(idx, tcid, name, args):
-                if first_tok["t"] is None:
-                    first_tok["t"] = time.time()
+                now = time.time()
+                if first_tok["t"] is None and (name or args):
+                    first_tok["t"] = now
+                live["chars"] += len(name or "") + len(args or "")
                 tc = tool_calls.setdefault(int(idx), {"id": "", "name": "", "arguments": ""})
                 if tcid and not tc["id"]:
                     tc["id"] = tcid
@@ -1288,6 +1537,7 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
                     tc["name"] += name
                 if args:
                     tc["arguments"] += args
+                emit_live(now, live_decode(now), max(1, int(live["chars"] / 4)))
 
             def on_finish_reason(r):
                 finish["reason"] = r
@@ -1300,7 +1550,7 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
 
             try:
                 with urllib.request.urlopen(req, timeout=600) as resp:
-                    read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_reason, on_meta)
+                    read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_reason, on_meta, on_progress)
             except urllib.error.HTTPError as e:
                 body = ""
                 try:
@@ -1532,6 +1782,21 @@ class KeyReader:
             except Exception:
                 pass
 
+    @staticmethod
+    def _win_mods() -> dict:
+        mods = {"shift": False, "ctrl": False, "alt": False}
+        if not IS_WINDOWS:
+            return mods
+        try:
+            import ctypes
+            u32 = ctypes.windll.user32
+            mods["shift"] = bool(u32.GetAsyncKeyState(0x10) & 0x8000)
+            mods["ctrl"] = bool(u32.GetAsyncKeyState(0x11) & 0x8000)
+            mods["alt"] = bool(u32.GetAsyncKeyState(0x12) & 0x8000)
+        except Exception:
+            pass
+        return mods
+
     def poll(self) -> list[tuple[str, str]]:
         """Return available key events; each is (kind, value)."""
         events: list[tuple[str, str]] = []
@@ -1539,14 +1804,21 @@ class KeyReader:
             import msvcrt
             while msvcrt.kbhit():
                 ch = msvcrt.getwch()
+                mods = self._win_mods()
                 if ch in ("\x00", "\xe0"):
                     code = msvcrt.getwch()
-                    events.append(("key", {
+                    mods = self._win_mods()
+                    base = {
                         "H": "up", "P": "down", "K": "left", "M": "right", "I": "pgup", "Q": "pgdn",
                         "G": "home", "O": "end", "S": "delete",
-                    }.get(code, "unknown")))
+                    }.get(code, "unknown")
+                    if mods["ctrl"] and base in ("left", "right"):
+                        base = "ctrl_" + base
+                    elif mods["ctrl"] and base == "delete":
+                        base = "ctrl_delete"
+                    events.append(("key", base))
                 else:
-                    events.append(self._map_char(ch))
+                    events.append(self._map_char(ch, mods))
             return events
         # POSIX raw mode with select
         if self.posix_fd is None:
@@ -1559,13 +1831,27 @@ class KeyReader:
                     break
                 if b == b"\x1b":
                     seq = b""
-                    while sel.select([self.posix_fd], [], [], 0.01)[0] and len(seq) < 5:
+                    while sel.select([self.posix_fd], [], [], 0.01)[0] and len(seq) < 8:
                         seq += os.read(self.posix_fd, 1)
                     if seq.startswith(b"[") or seq.startswith(b"O"):
                         code = seq[-1:]
-                        events.append(("key", {b"A": "up", b"B": "down", b"C": "right", b"D": "left",
-                                               b"5": "pgup", b"6": "pgdn", b"H": "home", b"F": "end",
-                                               b"3": "delete"}.get(code, "unknown")))
+                        ctrl = b";5" in seq
+                        base = {b"A": "up", b"B": "down", b"C": "right", b"D": "left",
+                                b"H": "home", b"F": "end", b"Z": "shift_tab"}.get(code)
+                        if base is None:
+                            if seq.startswith(b"[5") or seq == b"[5~":
+                                base = "pgup"
+                            elif seq.startswith(b"[6") or seq == b"[6~":
+                                base = "pgdn"
+                            elif seq.startswith(b"[3") or seq == b"[3~":
+                                base = "delete"
+                            else:
+                                base = "unknown"
+                        if ctrl and base in ("left", "right"):
+                            base = "ctrl_" + base
+                        events.append(("key", base))
+                    elif seq == b"\r":
+                        events.append(("key", "shift_enter"))
                     else:
                         events.append(("key", "esc"))
                 else:
@@ -1573,19 +1859,22 @@ class KeyReader:
                         ch = b.decode("utf-8")
                     except Exception:
                         continue
-                    events.append(self._map_char(ch))
+                    events.append(self._map_char(ch, {}))
         except Exception:
             pass
         return events
 
     @staticmethod
-    def _map_char(ch: str) -> tuple[str, str]:
+    def _map_char(ch: str, mods: dict | None = None) -> tuple[str, str]:
+        mods = mods or {}
+        shift = bool(mods.get("shift"))
+        ctrl = bool(mods.get("ctrl"))
         if ch in ("\r", "\n"):
-            return ("key", "enter")
-        if ch == "\x08":
-            return ("key", "backspace")
-        if ch == "\x7f":
-            return ("key", "backspace")
+            if ch == "\n":
+                return ("key", "enter")
+            return ("key", "shift_enter" if shift else "enter")
+        if ch in ("\x08", "\x7f"):
+            return ("key", "ctrl_backspace" if ctrl else "backspace")
         if ch == "\x03":
             return ("key", "ctrl_c")
         if ch == "\x19":
@@ -1597,9 +1886,15 @@ class KeyReader:
         if ch == "\x1b":
             return ("key", "esc")
         if ch == "\t":
+            if shift:
+                return ("key", "shift_tab")
             return ("char", "\t")
         if ch == "\x0c":
             return ("key", "ctrl_l")
+        if ctrl and ch.lower() in ("v", "y", "q", "c"):
+            return ("key", "ctrl_" + ch.lower())
+        if ctrl and ch.lower() in ("a", "e", "u", "k"):
+            return ("key", "ctrl_" + ch.lower())
         if ord(ch) >= 32:
             return ("char", ch)
         return ("key", "unknown")
@@ -1656,6 +1951,12 @@ class App:
         self.last_decode_tps: float | None = None
         self.total_cost_usd = 0.0
         self.ac_index = 0
+        self.live_completion_est = 0
+        self.last_retrieved_count = 0
+        self.memory = MemoryStore()
+        self.conversation_id = uuid.uuid4().hex[:12]
+        self.cursor_blink_on = True
+        self.last_blink = time.time()
 
         # args: optional initial server / model
         if getattr(args, "base_url", None):
@@ -1725,6 +2026,7 @@ class App:
             tmp = self.session_path().with_suffix(".tmp")
             data = {
                 "history": self.history,
+                "conversation_id": self.conversation_id,
                 "stats": {
                     "prompt_tokens": self.total_prompt_tokens,
                     "completion_tokens": self.total_completion_tokens,
@@ -1750,6 +2052,8 @@ class App:
             if not isinstance(hist, list) or not hist:
                 return
             self.history = hist
+            if data.get("conversation_id"):
+                self.conversation_id = str(data["conversation_id"])
             stats = data.get("stats") or {}
             if isinstance(stats, dict):
                 self.total_prompt_tokens = int(stats.get("prompt_tokens") or 0)
@@ -1790,6 +2094,8 @@ class App:
         self.last_decode_tps = None
         self.total_cost_usd = 0.0
         self.ac_index = 0
+        self.live_completion_est = 0
+        self.conversation_id = uuid.uuid4().hex[:12]
         self.save_session()
         self.add_info("New conversation. /models to choose a model.")
         self.dirty = True
@@ -1892,6 +2198,9 @@ class App:
         if self.busy:
             self.add_info("Still generating; press Ctrl+C to cancel.")
             return
+        self.auto_compact_if_needed()
+        self.live_completion_est = 0
+        self.memory.add(self.conversation_id, "user", text)
         has_images = bool(self.pending_images)
         display = text + (f"  [{len(self.pending_images)} image(s)]" if has_images else "")
         self.items.append(Item(kind="user", content=display))
@@ -1914,13 +2223,35 @@ class App:
         self.worker_busy_gen = gen
         self.cancel_event = threading.Event()
         self.status = f"Thinking... · {self.model}"
+        self.live_completion_est = 0
         self.dirty = True
+        query = ""
+        for m in reversed(self.history):
+            if m.get("role") == "user":
+                c = m.get("content")
+                if isinstance(c, list):
+                    query = " ".join(str(p.get("text", "")) for p in c if isinstance(p, dict) and p.get("type") == "text")
+                else:
+                    query = str(c or "")
+                break
+        memory_block = ""
+        self.last_retrieved_count = 0
+        if self.cfg.get("memory_inject", True) and query:
+            limit = int(self.cfg.get("memory_results") or 6)
+            hits = self.memory.search(query, limit)
+            # Do not inject the just-stored current user message back into the prompt.
+            hits = [h for h in hits if not (h.get("role") == "user" and " ".join(str(h.get("content", "")).split()) == " ".join(query.split()))]
+            self.last_retrieved_count = len(hits)
+            memory_block = self.memory.format_context_block(hits)
+        # Keep the system prompt stable and append retrieved memory as a system message just before the
+        # current user turn (persisted in history), so Basalt's prompt cache keeps the old prefix valid.
         sys_prompt = build_system_prompt(self.cwd, self.skills, self.cfg.get("reasoning_effort", "none"), self.agent)
         cfg_copy = json.loads(json.dumps(self.cfg))
         threading.Thread(
             target=agent_worker,
             args=(self.ui_queue, gen, self.history, sys_prompt, self.model, self.base_url, self.api_key,
                   cfg_copy, self.cancel_event, self.skills, self.cwd),
+            kwargs={"memory_block": memory_block},
             daemon=True,
         ).start()
 
@@ -1969,27 +2300,108 @@ class App:
         except Exception as e:
             self.add_error(f"Cannot change directory: {e}")
 
-    def compact_history(self):
-        if self.busy:
+    @staticmethod
+    def estimate_content_tokens(content) -> int:
+        if isinstance(content, list):
+            text = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text")
+        else:
+            text = str(content or "")
+        return max(1, len(text) // 4)
+
+    def active_context_tokens(self) -> int:
+        return sum(self.estimate_content_tokens(m.get("content")) for m in self.history
+                   if m.get("role") in ("user", "assistant"))
+
+    def compact_history(self, auto: bool = False):
+        if self.busy and not auto:
             self.add_info("Cancel the current generation first (Ctrl+C).")
-            return
-        if len(self.history) <= 4:
-            self.add_info("Conversation is already compact.")
-            return
-        keep = self.history[-6:]
+            return False
+        keep_n = max(2, int(self.cfg.get("preserve_recent_messages") or 10))
+        if len(self.history) <= keep_n + 1:
+            if not auto:
+                self.add_info("Conversation is already compact.")
+            return False
+        keep = self.history[-keep_n:]
         while keep and keep[0].get("role") != "user":
             keep = keep[1:]
         if not keep:
             keep = self.history[-2:]
-        removed = len(self.history) - len(keep)
+        dropped = self.history[: len(self.history) - len(keep)]
+        removed = len(dropped)
+        # Preserve the dropped turns in persistent memory as a compaction summary and keep originals in DB.
+        pieces = []
+        for m in dropped:
+            c = m.get("content")
+            if isinstance(c, list):
+                c = " ".join(str(p.get("text", "")) for p in c if isinstance(p, dict) and p.get("type") == "text")
+            c = " ".join(str(c or "").split())
+            if c:
+                pieces.append(f"{m.get('role')}: {c[:600]}")
+        if pieces:
+            summary = "[compacted conversation summary] " + " | ".join(pieces)
+            self.memory.add(self.conversation_id, "summary", summary[:12000])
         self.history = keep
         self.save_session()
-        self.add_info(f"Compacted conversation context: kept the latest {len(keep)} messages (removed {removed}).")
-        self.status = "Context compacted"
+        msg = f"Compacted conversation context: kept the latest {len(keep)} messages (removed {removed}); originals remain in memory.db."
+        if auto:
+            self.status = "Context auto-compacted · originals saved to memory"
+        else:
+            self.add_info(msg)
+            self.status = "Context compacted"
         self.dirty = True
+        return True
+
+    def auto_compact_if_needed(self):
+        if not self.cfg.get("auto_compact", True):
+            return
+        budget = int(self.cfg.get("max_active_tokens") or 24000)
+        if self.active_context_tokens() > budget:
+            self.compact_history(auto=True)
+
+    def show_memory(self, query: str = ""):
+        st = self.memory.stats()
+        if query.strip():
+            hits = self.memory.search(query, limit=12)
+            if not hits:
+                self.add_info(f"No memories matched '{query}'. ({st['count']} stored)")
+                return
+            lines = [f"Memory search '{query}' — {len(hits)} result(s):"]
+            for i, h in enumerate(hits, 1):
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(h.get("created") or time.time()))
+                snippet = " ".join(str(h["content"]).split())[:240]
+                lines.append(f"  {i}. [{h['role']} · {when}] {snippet}")
+            self.add_info("\n".join(lines))
+        else:
+            lines = [f"Persistent memory: {st['count']} entries from {st['conversations']} conversation(s)",
+                     f"Database: {st['path']} (FTS5: {'on' if st['fts'] else 'fallback LIKE'})"]
+            latest = self.memory.latest(8)
+            if latest:
+                lines.append("Latest entries:")
+                for h in latest:
+                    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(h.get("created") or time.time()))
+                    snippet = " ".join(str(h["content"]).split())[:180]
+                    lines.append(f"  [{h['role']} · {when}] {snippet}")
+            self.add_info("\n".join(lines))
+
+    def show_context(self):
+        budget = int(self.cfg.get("max_active_tokens") or 24000)
+        active = self.active_context_tokens()
+        st = self.memory.stats()
+        agent = next((a for a in AGENTS if a["id"] == self.agent), AGENTS[0])
+        pin, pout = model_prices(self.cfg, self.model, self.base_url)
+        lines = [
+            f"Active context : {active:,} / {budget:,} estimated tokens ({len(self.history)} messages)",
+            f"Working dir    : {self.cwd}",
+            f"Model / agent  : {self.model or '(none)'} · {agent['name']} · permission {self.permission_mode}",
+            f"Persistent DB  : {st['count']:,} entries, {st['conversations']} conversation(s), FTS5={'on' if st['fts'] else 'off'}",
+            f"Memory inject  : {'on' if self.cfg.get('memory_inject', True) else 'off'} · last retrieval: {self.last_retrieved_count} entries",
+            f"Auto compact   : {'on' if self.cfg.get('auto_compact', True) else 'off'} at {budget:,} tokens, keep last {self.cfg.get('preserve_recent_messages', 10)} messages",
+            f"Estimated cost : ${self.total_cost_usd:.4f} ({'local/free' if is_local_base(self.base_url) else f'~${pin:g}/${pout:g} per Mtok'})",
+        ]
+        self.add_info("\n".join(lines))
 
     def usage_metrics_text(self, compact: bool = False) -> str:
-        total = self.total_prompt_tokens + self.total_completion_tokens
+        total = self.total_prompt_tokens + self.total_completion_tokens + self.live_completion_est
         pp = f"{self.last_prefill_tps:.0f}" if self.last_prefill_tps is not None else "—"
         tg = f"{self.last_decode_tps:.1f}" if self.last_decode_tps is not None else "—"
         cost = f"${self.total_cost_usd:.4f}"
@@ -2008,6 +2420,8 @@ class App:
         perm = next((p for p in PERMISSION_MODES if p["id"] == self.permission_mode), PERMISSION_MODES[1])
         pin, pout = model_prices(self.cfg, self.model, self.base_url)
         price_note = "local / free" if is_local_base(self.base_url) else f"~${pin:g}/M input, ${pout:g}/M output (estimate)"
+        pp_txt = f"{self.last_prefill_tps:.1f} t/s" if self.last_prefill_tps is not None else "—"
+        tg_txt = f"{self.last_decode_tps:.1f} t/s" if self.last_decode_tps is not None else "—"
         lines = [
             f"Model      : {self.model or '(none)'} @ {self.base_url or '(none)'}",
             f"Workspace  : {self.cwd}",
@@ -2015,7 +2429,7 @@ class App:
             f"Permission : {perm['name']} — {perm['description']}",
             f"Reasoning  : {self.cfg.get('reasoning_effort', 'none')} · Max tokens: {self.cfg.get('max_tokens', 8192)}",
             f"Tokens     : {self.total_prompt_tokens:,} prompt + {self.total_completion_tokens:,} completion = {self.total_prompt_tokens + self.total_completion_tokens:,} total",
-            f"Speed      : prefill {self.usage_metrics_text(False).split('prefill ')[1].split(' · decode')[0]} · decode {self.last_decode_tps:.1f} t/s" if self.last_decode_tps is not None else "Speed      : (no request yet)",
+            f"Speed      : prefill {pp_txt} · decode {tg_txt}",
             f"Cost       : ${self.total_cost_usd:.4f} ({price_note})",
         ]
         self.add_info("\n".join(lines))
@@ -2050,6 +2464,15 @@ class App:
         a = next((x for x in AGENTS if x["id"] == agent_id), AGENTS[0])
         self.status = f"Agent: {a['name']}"
         self.add_info(f"Agent switched to {a['name']}: {a['description']}")
+        self.dirty = True
+
+    def toggle_plan_mode(self):
+        # Shift+Tab toggles Build <-> Plan (Plan badge is green in the status bar).
+        new_agent = "build" if self.agent == "plan" else "plan"
+        self.agent = new_agent
+        self.cfg["agent"] = new_agent
+        save_config(self.cfg)
+        self.status = f"Agent: {'Plan' if new_agent == 'plan' else 'Build'} (Shift+Tab to toggle)"
         self.dirty = True
 
     def select_permission_mode(self, mode_id: str):
@@ -2189,6 +2612,10 @@ class App:
             self.new_session()
         elif canon == "compact":
             self.compact_history()
+        elif canon == "memory":
+            self.show_memory(rest)
+        elif canon == "context":
+            self.show_context()
         elif canon == "stats":
             self.show_stats()
         elif canon == "init":
@@ -2588,6 +3015,8 @@ class App:
             self.input = self.input[: self.cursor] + val + self.input[self.cursor :]
             self.cursor += 1
             self.ac_index = 0
+            self.cursor_blink_on = True
+            self.last_blink = time.time()
             self.dirty = True
             return
         if val == "enter":
@@ -2596,22 +3025,77 @@ class App:
                 self.apply_command_suggestion(sugs[self.ac_index])
             else:
                 self.submit_input()
+        elif val == "shift_enter":
+            self.input = self.input[: self.cursor] + "\n" + self.input[self.cursor :]
+            self.cursor += 1
+            self.ac_index = 0
+            self.cursor_blink_on = True
+            self.last_blink = time.time()
+            self.dirty = True
+        elif val == "shift_tab":
+            self.toggle_plan_mode()
         elif val == "backspace":
             if self.cursor > 0:
                 self.input = self.input[: self.cursor - 1] + self.input[self.cursor :]
                 self.cursor -= 1
                 self.ac_index = 0
+                self.cursor_blink_on = True
+                self.last_blink = time.time()
+                self.dirty = True
+        elif val == "ctrl_backspace":
+            if self.cursor > 0:
+                cut = word_left_index(self.input, self.cursor)
+                self.input = self.input[:cut] + self.input[self.cursor :]
+                self.cursor = cut
+                self.ac_index = 0
+                self.cursor_blink_on = True
+                self.last_blink = time.time()
                 self.dirty = True
         elif val == "delete":
             if self.cursor < len(self.input):
                 self.input = self.input[: self.cursor] + self.input[self.cursor + 1 :]
                 self.ac_index = 0
                 self.dirty = True
+        elif val == "ctrl_delete":
+            if self.cursor < len(self.input):
+                cut = word_right_index(self.input, self.cursor)
+                self.input = self.input[: self.cursor] + self.input[cut:]
+                self.ac_index = 0
+                self.dirty = True
         elif val == "left":
             self.cursor = max(0, self.cursor - 1)
+            self.cursor_blink_on = True
+            self.last_blink = time.time()
             self.dirty = True
         elif val == "right":
             self.cursor = min(len(self.input), self.cursor + 1)
+            self.cursor_blink_on = True
+            self.last_blink = time.time()
+            self.dirty = True
+        elif val == "ctrl_left":
+            self.cursor = word_left_index(self.input, self.cursor)
+            self.cursor_blink_on = True
+            self.last_blink = time.time()
+            self.dirty = True
+        elif val == "ctrl_right":
+            self.cursor = word_right_index(self.input, self.cursor)
+            self.cursor_blink_on = True
+            self.last_blink = time.time()
+            self.dirty = True
+        elif val == "ctrl_a":
+            self.cursor = 0
+            self.cursor_blink_on = True
+            self.last_blink = time.time()
+            self.dirty = True
+        elif val == "ctrl_e":
+            self.cursor = len(self.input)
+            self.cursor_blink_on = True
+            self.last_blink = time.time()
+            self.dirty = True
+        elif val == "ctrl_u":
+            self.input = self.input[self.cursor:]
+            self.cursor = 0
+            self.ac_index = 0
             self.dirty = True
         elif val == "home":
             self.cursor = 0
@@ -2687,6 +3171,7 @@ class App:
             if tag == "usage":
                 _, gen, ptok, ctok, prefill_tps, decode_tps = ev
                 if gen == self.gen:
+                    self.live_completion_est = 0
                     self.total_prompt_tokens += int(ptok or 0)
                     self.total_completion_tokens += int(ctok or 0)
                     if prefill_tps is not None:
@@ -2695,6 +3180,15 @@ class App:
                         self.last_decode_tps = float(decode_tps)
                     self.total_cost_usd += estimate_cost_usd(self.cfg, self.model, self.base_url,
                                                              int(ptok or 0), int(ctok or 0))
+                    self.dirty = True
+            elif tag == "live_metrics":
+                _, gen, prefill_tps, decode_tps, approx_completion = ev
+                if gen == self.gen:
+                    if prefill_tps is not None:
+                        self.last_prefill_tps = float(prefill_tps)
+                    if decode_tps is not None:
+                        self.last_decode_tps = float(decode_tps)
+                    self.live_completion_est = int(approx_completion or 0)
                     self.dirty = True
             elif tag == "delta":
                 _, gen, kind, text = ev
@@ -2732,6 +3226,7 @@ class App:
                 self.stream_item.pending = False
                 if final and content:
                     self.last_final_raw = content
+                    self.memory.add(self.conversation_id, "assistant", content)
                 self.stream_item = None
                 self.dirty = True
             elif tag == "tool_start":
@@ -2776,6 +3271,7 @@ class App:
                     self.worker_busy_gen = None
                     self.stream_item = None
                     self.cancel_event = None
+                    self.live_completion_est = 0
                     self.save_session()
                     self.status = f"Ready · {self.model or 'no model'} · /models · /help"
                     self.scroll = 0
@@ -2808,8 +3304,19 @@ class App:
                     self.status = "Local model failed · /models"
 
     # ---- transcript rendering ----
-    def render_markdown(self, text: str, width: int, base_color: str, code_color: str) -> list[str]:
+    def render_markdown(self, text: str, width: int, base_color: str, code_color: str, bg: bool = True) -> list[str]:
+        c = self.theme
+        bg_on = c.md_bg if bg else ""
         out: list[str] = []
+
+        def styled(txt: str, color: str | None = None, bold: bool = False) -> str:
+            if len(txt) > width:
+                txt = txt[:width]
+            pad = max(0, width - len(txt))
+            col = color or base_color
+            line = bg_on + (BOLD if bold else "") + col + txt + (" " * pad if bg else "") + RESET
+            return line
+
         in_code = False
         for raw in text.split("\n"):
             stripped = raw.strip()
@@ -2817,28 +3324,30 @@ class App:
                 if not in_code:
                     in_code = True
                     lang = stripped[3:].strip() or "code"
-                    out.append(self.theme.dim + f"  ┌─ {lang} " + "─" * max(0, width - len(lang) - 6) + RESET)
+                    txt = "  ┌─ " + lang + " " + "─" * max(0, width - len(lang) - 7)
+                    out.append(styled(txt, c.md_dim))
                 else:
                     in_code = False
-                    out.append(self.theme.dim + "  └" + "─" * max(0, width - 3) + RESET)
+                    txt = "  └" + "─" * max(0, width - 3)
+                    out.append(styled(txt, c.md_dim))
                 continue
             if in_code:
                 for chunk in hard_wrap(raw, max(4, width - 3)):
-                    out.append(code_color + "  │ " + chunk + RESET)
+                    out.append(styled("  │ " + chunk, code_color))
                 continue
             if not raw:
-                out.append("")
+                out.append(styled("", base_color))
                 continue
             if raw.startswith("#"):
                 title = raw.lstrip("#").strip()
                 for chunk in word_wrap(title, width, prefix="  "):
-                    out.append(self.theme.accent + BOLD + chunk + RESET)
+                    out.append(styled(chunk, c.md_accent, bold=True))
             elif raw.lstrip().startswith(("- ", "* ")):
-                for chunk in word_wrap(raw.strip(), width, prefix="  "):
-                    out.append(base_color + chunk + RESET)
+                for chunk in word_wrap(raw.strip(), width, prefix="  • "):
+                    out.append(styled(chunk, base_color))
             else:
                 for chunk in word_wrap(raw, width, prefix="  "):
-                    out.append(base_color + chunk + RESET)
+                    out.append(styled(chunk, base_color))
         return out
 
     def build_transcript(self, width: int) -> list[str]:
@@ -2891,21 +3400,22 @@ class App:
                     head = "─ FINAL ANSWER "
                     top = c.border + "╭" + head + "─" * max(0, box_w - len(head) - 2) + "╮" + RESET
                     lines.append(top)
+                    inner_w = box_w - 4
                     if it.content:
-                        md = self.render_markdown(it.content, box_w - 4, c.assistant, c.code)
+                        md = self.render_markdown(it.content, inner_w, c.assistant, c.code, bg=True)
                     else:
-                        md = [c.dim + "(empty)" + RESET]
+                        md = [c.md_bg + " " * inner_w + RESET]
                     for ln in md:
-                        pad = max(0, box_w - 4 - vis_len(ln))
-                        lines.append(c.border + "│ " + RESET + ln + " " * pad + c.border + " │" + RESET)
+                        lines.append(c.border + "│ " + RESET + ln + c.border + " │" + RESET)
                     hint = " Ctrl+Y or /copy copies raw Markdown "
                     bot = c.border + "╰" + hint + "─" * max(0, box_w - len(hint) - 2) + "╯" + RESET
                     lines.append(bot)
                 else:
                     if it.content:
-                        lines.extend(self.render_markdown(it.content, width, c.assistant, c.code))
+                        lines.extend(self.render_markdown(it.content, width, c.assistant, c.code, bg=True))
                     elif it.pending:
                         lines.append(c.dim + "  …" + RESET)
+
         return lines
 
     def build_modal_lines(self, width: int, height: int) -> list[str]:
@@ -3126,75 +3636,96 @@ class App:
                 body = body[: body_h - len(drop)] + drop
             lines.extend(body)
 
-        # Input box: brighter background, visible left marker, 3 text rows
+        # Input box: bright surface, colored border, left marker, 3 rows, custom blinking blue block cursor
         box_w = width
         cw = max(10, box_w - 4)
         cursor = max(0, min(self.cursor, len(self.input)))
-        if self.input:
-            wrapped = hard_wrap(self.input, cw)
-        else:
-            wrapped = [""]
-        cur_line = min(len(wrapped) - 1, cursor // cw)
-        cur_col = cursor % cw if cursor < len(self.input) or len(wrapped) > 1 else len(self.input)
-        if self.input and len(self.input) % cw == 0 and cursor == len(self.input):
-            cur_line = len(wrapped) - 1
-            cur_col = cw
+        wrapped, cur_line, cur_col = wrap_input_with_cursor(self.input, cw, cursor)
         view_start = max(0, min(cur_line - inner_h + 1, max(0, len(wrapped) - inner_h)))
         img_count = len(self.pending_images)
         label = " Input" + (f" · {img_count} image(s)" if img_count else "") + " "
         top = (c.border + "╭─" + c.primary + BOLD + label + RESET + c.border
                + "─" * max(0, box_w - 3 - len(label)) + "╮" + RESET)
         lines.append(top)
+        show_cursor = self.cursor_blink_on
+
+        def plain_seg(text: str, fg: str) -> str:
+            text = text[:cw]
+            return c.input_bg + fg + text + " " * max(0, cw - len(text)) + RESET
+
         for row in range(inner_h):
             li = view_start + row
             raw = wrapped[li] if li < len(wrapped) else ""
             if not self.input and row == 0:
-                text = "Type a message or / for commands · Ctrl+V paste text/image"
-                fg = c.input_dim
-                pad = max(0, cw - len(text))
-                seg = c.input_marker + "▌" + c.input_bg + " " + fg + text + " " * pad + RESET
+                placeholder = "Type a message or / for commands · Shift+Enter newline · Ctrl+V paste image"
+                if show_cursor:
+                    rest = placeholder[: max(0, cw - 1)]
+                    content = (c.input_bg + c.cursor_bg + c.cursor_fg + " " + RESET + c.input_bg + c.input_dim
+                               + rest + " " * max(0, cw - 1 - len(rest)) + RESET)
+                else:
+                    content = plain_seg(placeholder, c.input_dim)
+            elif li == cur_line and show_cursor:
+                before = raw[:cur_col]
+                if cur_col < len(raw):
+                    cell = raw[cur_col]
+                    after = raw[cur_col + 1:]
+                else:
+                    cell = " "
+                    after = ""
+                pad = max(0, cw - len(before) - 1 - len(after))
+                content = (c.input_bg + c.input_fg + before + c.input_bg + c.cursor_bg + c.cursor_fg + cell + RESET
+                           + c.input_bg + c.input_fg + after + " " * pad + RESET)
             else:
-                fg = c.input_fg
-                pad = max(0, cw - len(raw))
-                seg = c.input_marker + "▌" + c.input_bg + " " + fg + raw + " " * pad + RESET
-            inner_line = c.input_border + "│" + RESET + c.input_bg + seg + c.input_border + "│" + RESET
+                content = plain_seg(raw, c.input_fg)
+            inner_line = (c.input_border + "│" + RESET + c.input_bg + c.input_marker + "▌" + RESET + c.input_bg
+                          + " " + content + c.input_border + "│" + RESET)
             lines.append(inner_line)
-        hint = " Ctrl+V paste text/image · / commands · Enter send "
+        hint = " Ctrl+V paste text/image · Shift+Enter newline · / commands · Enter send "
         if len(hint) + 4 <= box_w:
             bottom = c.border + "╰─" + c.dim + hint + c.border + "─" * max(0, box_w - 3 - len(hint)) + "╯" + RESET
         else:
             bottom = c.border + "╰" + "─" * max(0, box_w - 2) + "╯" + RESET
         lines.append(bottom)
 
-        # Status bar: left status, right tokens / speeds / dollar cost
-        status = self.status
-        if self.busy:
-            status = f"{spinner} {status} · Ctrl+C cancel"
+        # Status bar: "Ready · Build/Plan" (Plan green), detail left; tokens / speeds / cost right
         right = self.usage_metrics_text(False)
         left_w = width - len(right) - 3
-        if left_w < 18:
+        if left_w < 30:
             right = self.usage_metrics_text(True)
             left_w = width - len(right) - 3
-        if left_w < 8:
-            right = self.usage_metrics_text(True)
-            right = right[: max(0, width - 8)]
+        if left_w < 12:
+            right = right[: max(0, width - 14)]
             left_w = max(0, width - len(right) - 3)
-        left_s = clip_plain(status, max(0, left_w))
-        pad = max(0, width - 2 - len(left_s) - len(right))
-        status_line = c.bar + " " + left_s + " " * pad + c.accent + right + " " + RESET
+
+        if self.busy:
+            plain_left = f"{spinner} {self.status} · Ctrl+C cancel"
+            plain_left = clip_plain(plain_left, max(0, left_w))
+            left_styled = c.bar + " " + plain_left
+            left_len = 1 + len(plain_left)
+        else:
+            rest = self.status
+            if rest.startswith("Ready"):
+                rest = rest[5:].strip(" ·")
+            agent_label = "Plan" if self.agent == "plan" else "Build"
+            agent_style = (c.ok + BOLD) if self.agent == "plan" else (c.accent + BOLD)
+            prefix_plain = "Ready · " + agent_label
+            rest_txt = (" · " + rest) if rest else ""
+            allowed_rest = max(0, left_w - 1 - len(prefix_plain) - 3)
+            if rest and len(rest_txt) - 3 > allowed_rest:
+                rest_txt = " · " + clip_plain(rest, allowed_rest)
+            left_styled = c.bar + " " + "Ready · " + agent_style + agent_label + c.bar + rest_txt
+            left_len = 1 + len(prefix_plain) + len(rest_txt)
+        pad = max(0, width - left_len - len(right) - 1)
+        status_line = left_styled + " " * pad + c.accent + right + " " + RESET
         lines.append(status_line)
 
-        # Cursor in the input box
-        input_top_row = 2 + body_h + 2          # 1-based row of first inner input line
-        cursor_row = input_top_row + max(0, cur_line - view_start)
-        cursor_col = 4 + cur_col
-        out = ["\x1b[H"]
+        out = ["\x1b[H\x1b[?25l"]
         for i, line in enumerate(lines[:height]):
             out.append(f"\x1b[{i + 1};1H" + line + "\x1b[0m\x1b[K")
-        out.append(f"\x1b[{max(1, min(height - 1, cursor_row))};{max(1, min(width, cursor_col))}H\x1b[?25h")
         sys.stdout.write("".join(out))
         sys.stdout.flush()
         self.last_render = time.time()
+
 
 
     # ---- cleanup ----
@@ -3275,6 +3806,10 @@ def main(argv: list[str]) -> int:
                     break
             app.drain_events()
             now = time.time()
+            if now - app.last_blink > 0.45:
+                app.cursor_blink_on = not app.cursor_blink_on
+                app.last_blink = now
+                app.dirty = True
             if app.busy and now - last_spin > 0.12:
                 app.spinner_i = (app.spinner_i + 1) % 10
                 last_spin = now

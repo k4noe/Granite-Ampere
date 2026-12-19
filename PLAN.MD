@@ -87,6 +87,17 @@ Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) an
 - [x] `/cd` changes working directory and reloads skills; `/compact` trims old history; `/stats` shows full session stats; `/init` and `/review` send guided agent prompts
 - [x] Verified: autocomplete matches, render layout, agents/permissions/cd/connect modals, clipboard text paste, clipboard image paste (PNG attach), mock SSE usage/timings events, real Qwen4 local-launch chat with metrics (tok/prefill/decode/cost) populated
 
+### Plan A follow-up 2 (2026-12-19, implemented)
+- [x] `Shift+Enter` = newline in prompt input
+- [x] `Ctrl+Backspace` = delete previous word; `Ctrl+Delete` = delete next word; `Ctrl+Left/Right` = move by word
+- [x] Blinking thick blue block cursor drawn inside the input box (custom cell highlight, terminal caret hidden)
+- [x] Assistant Markdown rendered on a slightly different background surface (including Final Answer card)
+- [x] Periodic prefill/decode speed updates during generation (`return_progress`/`prompt_progress` on local Basalt + streaming-delta estimate live events), exact usage/timings settle at finish
+- [x] Status bar `Ready · Build` / `Ready · Plan`; `Shift+Tab` toggles Build ↔ Plan; Plan badge green
+- [x] Read `context.txt` and implemented host-side infinite context: SQLite + FTS5 persistent memory (`memory.db`), memory injection via relevance search (as a history message before the current turn so the prompt-cache prefix stays stable), auto-compaction summary preservation, `/memory [query]`, `/context`, config `max_active_tokens` / `preserve_recent_messages` / `memory_inject` / `memory_results` / `auto_compact`
+- [x] Engine-side note: Basalt already provides native 131K–1M context, prefix/prompt cache, KV quantization/streaming and `--fit-max-tokens`; unlimited logical history belongs in the TUI memory layer, not by changing KV cache semantics. Verified live-metrics event flow via mock SSE (prefill 300/318 t/s, decode estimate, exact final usage), memory search/compaction, new input keys, render layout.
+- [x] Verified: py_compile, headless memory/FTS search + compaction, mock SSE live metrics (4 live events before final usage), render layout with Plan green + blue blinking cursor style + Markdown background.
+
 ### Phase A2 — Rust port (after toolchain/crates available)
 - [ ] Port TUI to Rust (Ratatui/Crossterm or selected OpenCode Rust UI crates) with same command/behavior
 - [ ] Build script integration (`cargo build --release`, copy `granite-basalt-tui.exe` to `bin/`)
