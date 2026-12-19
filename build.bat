@@ -5,6 +5,8 @@ rem Usage: build.bat [cuda_arch] [models]
 rem   build.bat             -> sm_86, all models
 rem   build.bat 86 all      -> same
 rem   build.bat 86 qwen4exp -> one model family
+rem   build.bat 86 "qwen4exp;gemma4;inkling2" -> selected model families
+rem The TUI (tui\granite_basalt_tui.py) is stdlib Python and is copied to bin\tui automatically.
 set "ROOT=%~dp0"
 cd /d "%ROOT%"
 
@@ -65,7 +67,14 @@ if errorlevel 1 (
   exit /b 1
 )
 
+if exist "%ROOT%tui\granite_basalt_tui.py" (
+  if not exist "%ROOT%bin\tui" mkdir "%ROOT%bin\tui"
+  copy /Y "%ROOT%tui\granite_basalt_tui.py" "%ROOT%bin\tui\granite_basalt_tui.py" >nul
+  echo [build] TUI bundled: bin\tui\granite_basalt_tui.py
+)
+
 echo [build] done. Binaries:
 dir /b "%ROOT%bin\*.exe"
 echo [build] serve with: bin\basalt.exe serve --model MODEL.basalt --kv int8 --max-context 32768
+echo [build] terminal UI with: bin\basalt.exe --ui
 exit /b 0

@@ -4,6 +4,8 @@
 #   ./build.sh             -> sm_86, all models
 #   ./build.sh 86 all      -> same
 #   ./build.sh 86 qwen4exp -> one model family
+#   ./build.sh 86 "qwen4exp;gemma4;inkling2" -> selected model families
+# The TUI (tui/granite_basalt_tui.py) is stdlib Python and is copied to bin/tui automatically.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -33,6 +35,13 @@ cmake -S . -B build -G Ninja \
 echo "[build] building with ${JOBS} jobs..."
 cmake --build build -j "${JOBS}"
 
+if [[ -f tui/granite_basalt_tui.py ]]; then
+  mkdir -p bin/tui
+  cp -f tui/granite_basalt_tui.py bin/tui/granite_basalt_tui.py
+  echo "[build] TUI bundled: bin/tui/granite_basalt_tui.py"
+fi
+
 echo "[build] done. Binaries:"
 ls -1 bin/basalt bin/basalt-bench bin/basalt-probe bin/basalt-vision 2>/dev/null || ls -1 bin/
 echo "[build] serve with: bin/basalt serve --model MODEL.basalt --kv int8 --max-context 32768"
+echo "[build] terminal UI with: bin/basalt --ui"

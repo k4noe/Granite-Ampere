@@ -29,16 +29,21 @@ int ui_subcommand(int argc, char** argv) {
         basalt::log::error("basalt --ui", "cannot find the directory above this binary");
         return 1;
     }
+    const size_t cut = exe.find_last_of("/\\");
+    const std::string exe_dir = cut == std::string::npos ? std::string() : exe.substr(0, cut);
     std::string script;
     uint64_t size = 0;
-    for (const std::string& candidate : {root + "/tui/granite_basalt_tui.py", root + "/tools/tui/granite_basalt_tui.py"}) {
+    for (const std::string& candidate : {
+             exe_dir + "/tui/granite_basalt_tui.py",       // bundled beside the binaries (build scripts copy it here)
+             root + "/tui/granite_basalt_tui.py",          // repository / install root layout
+             root + "/tools/tui/granite_basalt_tui.py"}) {
         if (basalt::platform::file_size(candidate, size)) {
             script = candidate;
             break;
         }
     }
     if (script.empty()) {
-        basalt::log::error("basalt --ui", "Granite-Basalt TUI not found under %s/tui/granite_basalt_tui.py", root.c_str());
+        basalt::log::error("basalt --ui", "Granite-Basalt TUI not found (looked for tui/granite_basalt_tui.py beside basalt.exe and under %s)", root.c_str());
         return 1;
     }
     std::string python = basalt::platform::python_interpreter(root);
