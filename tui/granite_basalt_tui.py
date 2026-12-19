@@ -1370,6 +1370,19 @@ class App:
             self.base_url = normalize_base(args.base_url)
             self.api_key = getattr(args, "api_key", "") or ""
             self.model = getattr(args, "model", None)
+            if not self.model:
+                try:
+                    ids = fetch_model_ids(self.base_url, self.api_key, timeout=2.5)
+                    self.model = ids[0] if ids else None
+                except Exception:
+                    self.model = None
+            if self.model:
+                netloc = urllib.parse.urlsplit(self.base_url).netloc
+                if netloc.startswith("127.0.0.1") or netloc.startswith("localhost"):
+                    self.provider_name = f"Local Basalt :{urllib.parse.urlsplit(self.base_url).port or 80}"
+                else:
+                    self.provider_name = netloc
+                self.status = f"Model: {self.model} · {self.provider_name} · /models · /help"
         self.restore_last_session()
         self.add_info(f"{APP_NAME} {APP_VERSION} · workspace: {self.cwd} · theme: {self.theme.name}")
         if getattr(args, "model_path", None):
