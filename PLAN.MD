@@ -76,6 +76,17 @@ Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) an
 - Online providers were validated with a local mock SSE server because `static.rust-lang.org` / external HTTPS is unreachable in this environment; websearch/webfetch likewise implemented but not live-tested.
 - Images require a vision-capable model (e.g. Qwen4 with `--vision dynamic`); attachment path only (no clipboard image paste yet).
 
+### Plan A follow-up enhancements (2026-12-19, implemented)
+- [x] Bottom-right status bar metrics: cumulative prompt+completion tokens, last prefill t/s, last decode t/s, estimated USD cost (Basalt `timings`/`usage`; local endpoints `$0.0000`; online built-in table or per-provider prices via `/provider add ... input$ output$`)
+- [x] Taller 3-row input box with brighter background, colored border and left `▌` marker; placeholder + key hints
+- [x] `Ctrl+V` pastes text or clipboard image (Windows PowerShell STA `System.Windows.Forms.Clipboard::GetImage`; image saved as PNG attachment; text fallback via Clipboard::GetText; POSIX fallback wl-paste/xclip)
+- [x] `/` live command autocomplete/search dropdown above the prompt with `↑/↓`, `Tab`/`Enter`, matches OpenCode-style command list: `/models`, `/agents`, `/connect`, `/permissions`, `/cd`, `/provider`, `/theme`, `/think`, `/max-tokens`, `/image`, `/skills`, `/skill`, `/copy`, `/copy-fence`, `/new`, `/clear`, `/compact`, `/init`, `/review`, `/stats`, `/settings`, `/help`, `/quit`
+- [x] `/agents` modal (Build / Plan / Ask; tool set filtered per agent and system prompt updated; Plan read-only; Ask no tools)
+- [x] `/connect` integration modal (OpenAI, OpenRouter, DeepSeek, Ollama, LM Studio, custom base URL + API key input modal)
+- [x] `/permissions` + `/settings` dropdown with 3 modes: Ask for approval (all tools + internet), Approve for me (only risky edits/shell), Run automatically (never ask; full access); header shows active agent + mode
+- [x] `/cd` changes working directory and reloads skills; `/compact` trims old history; `/stats` shows full session stats; `/init` and `/review` send guided agent prompts
+- [x] Verified: autocomplete matches, render layout, agents/permissions/cd/connect modals, clipboard text paste, clipboard image paste (PNG attach), mock SSE usage/timings events, real Qwen4 local-launch chat with metrics (tok/prefill/decode/cost) populated
+
 ### Phase A2 — Rust port (after toolchain/crates available)
 - [ ] Port TUI to Rust (Ratatui/Crossterm or selected OpenCode Rust UI crates) with same command/behavior
 - [ ] Build script integration (`cargo build --release`, copy `granite-basalt-tui.exe` to `bin/`)

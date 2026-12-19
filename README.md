@@ -175,7 +175,14 @@ Inside the TUI:
 | `/skills`, `skill` tool | Lists/loads `SKILL.md` files from `.granite-basalt/skills`, `.granite/skills`, `.claude/skills`, `.opencode/skills`, and the config dir. |
 | `/new`, `/clear`, `/help`, `/quit` | Session/help commands. |
 
-The agent streams answers, uses OpenAI function calling with built-in tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `bash`, `webfetch`, `websearch`, `skill`), asks permission before mutating files or running shell commands, and wraps final answers in a copyable **FINAL ANSWER** card. `basalt.exe --ui --help` shows TUI flags (`--theme`, `--base-url`, `--api-key`, `--model`, `--engine`, `--fresh`).
+The agent streams answers, uses OpenAI function calling with built-in tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `bash`, `webfetch`, `websearch`, `skill`), and wraps final answers in a copyable **FINAL ANSWER** card. `basalt.exe --ui --help` shows TUI flags (`--theme`, `--base-url`, `--api-key`, `--model`, `--engine`, `--fresh`).
+
+TUI interaction details:
+
+- **Command autocomplete:** typing `/` (or `/mod`, `/agent`, `/conn`, ...) opens a live command list above the input. Use `↑/↓` and `Tab`/`Enter` to select; commands with arguments insert `/name ` so you can type them. Built-ins include `/models`, `/agents` (switch Build/Plan/Ask), `/connect` (OpenAI/OpenRouter/DeepSeek/Ollama/LM Studio/custom URL), `/permissions`, `/cd <path>`, `/provider`, `/theme`, `/think`, `/max-tokens`, `/image`, `/skills`, `/skill`, `/copy`, `/copy-fence`, `/new`, `/compact`, `/init`, `/review`, `/stats`, `/settings`, `/help`, `/quit`.
+- **Permission modes** (`/permissions` or `/settings`): **Ask for approval** (ask before using tools or the internet), **Approve for me** (only ask for risky file edits / shell commands), **Run automatically** (never ask; runs outside the sandbox with full access to the computer). The active agent and permission mode are shown in the header.
+- **Input box:** 3-row scrollable text area with a brighter background, colored border and left marker. `Ctrl+V` pastes clipboard **text** or, if the clipboard holds an image, attaches it to the next message (same as `/image`). Images are sent as `image_url` data URIs.
+- **Status bar:** bottom-right shows cumulative tokens, last prefill/decode speed in tok/s, and estimated dollar cost. Local Basalt endpoints are `$0.0000`; online estimates use a built-in price table or per-provider prices: `/provider add <name> <base_url> [api_key] [input_usd_per_mtok output_usd_per_mtok]`.
 
 ### Verified RTX 3060 12 GB example (Qwen4-35B-A3B NVFP4)
 

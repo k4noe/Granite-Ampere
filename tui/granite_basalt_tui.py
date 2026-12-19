@@ -119,6 +119,14 @@ class Theme:
         self.thinking = rgb_fg(self.c["thinking"])
         self.bar = rgb_bg(self.c["bg"]) + rgb_fg(contrast_fg(self.c["bg"]))
         self.bar_dim = rgb_bg(self.c["bg"]) + rgb_fg(self.c["dim"])
+        # Prompt input box: a noticeably lighter surface than the transcript background.
+        ib = tuple(min(255, c + 26) for c in self.c["bg"])
+        self.input_bg = rgb_bg(ib)
+        self.input_fg = rgb_fg(contrast_fg(ib))
+        self.input_dim = rgb_bg(ib) + rgb_fg(self.c["dim"])
+        self.input_border = rgb_fg(self.c["primary"])
+        self.input_marker = rgb_bg(ib) + BOLD + rgb_fg(self.c["secondary"])
+        self.input_reset = RESET + rgb_fg(contrast_fg(ib))
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +169,79 @@ def default_config() -> dict:
         "temperature": 0.6,
         "last_model_dir": "",
         "local_model_args": [],
+        "permission_mode": "approve",
+        "agent": "build",
+        "pricing": {},
     }
+
+
+AGENTS = [
+    {"id": "build", "name": "Build", "description": "Default coding agent: read, edit, run commands, browse the web and use skills"},
+    {"id": "plan", "name": "Plan", "description": "Read-only planning agent: inspect files, search, browse and load skills (no edits or shell)"},
+    {"id": "ask", "name": "Ask", "description": "Answer questions directly without using tools"},
+]
+
+PERMISSION_MODES = [
+    {"id": "ask", "name": "Ask for approval", "description": "Ask before using tools or the internet"},
+    {"id": "approve", "name": "Approve for me", "description": "Only ask for actions that look risky (file edits and shell commands)"},
+    {"id": "auto", "name": "Run automatically", "description": "Never ask; runs outside the sandbox with full access to your computer"},
+]
+
+CONNECT_PRESETS = [
+    {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "needs_key": True},
+    {"name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "needs_key": True},
+    {"name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "needs_key": True},
+    {"name": "Ollama (local)", "base_url": "http://127.0.0.1:11434/v1", "needs_key": False},
+    {"name": "LM Studio (local)", "base_url": "http://127.0.0.1:1234/v1", "needs_key": False},
+    {"name": "Custom OpenAI-compatible...", "base_url": "", "needs_key": False, "custom": True},
+]
+
+# Slash commands shown in the "/" autocomplete dropdown.  Names and intent follow
+# OpenCode's command set where they apply to this local TUI.
+COMMANDS = [
+    {"name": "models", "aliases": ["model"], "args": "", "desc": "Switch model: browse local .basalt, auto local server, or online providers"},
+    {"name": "agents", "aliases": ["agent"], "args": "", "desc": "Switch agent (Build, Plan, Ask)"},
+    {"name": "connect", "aliases": [], "args": "", "desc": "Connect an integration (OpenAI, OpenRouter, DeepSeek, Ollama, LM Studio, custom URL)"},
+    {"name": "permissions", "aliases": ["permission"], "args": "", "desc": "Permission mode: Ask for approval, Approve for me, or Run automatically"},
+    {"name": "cd", "aliases": [], "args": "<path>", "desc": "Change working directory"},
+    {"name": "provider", "aliases": [], "args": "<add|list|remove ...>", "desc": "Manage online OpenAI-compatible providers"},
+    {"name": "theme", "aliases": [], "args": "[name|random]", "desc": "Change the Granite-Basalt color theme"},
+    {"name": "think", "aliases": [], "args": "<none|low|medium|high>", "desc": "Set reasoning effort"},
+    {"name": "max-tokens", "aliases": ["max"], "args": "<N>", "desc": "Set maximum output tokens"},
+    {"name": "image", "aliases": [], "args": "<path|clear>", "desc": "Attach an image to the next message"},
+    {"name": "skills", "aliases": [], "args": "", "desc": "List available skills"},
+    {"name": "skill", "aliases": [], "args": "<name>", "desc": "Load and show a skill's instructions"},
+    {"name": "copy", "aliases": [], "args": "", "desc": "Copy the last final answer as raw Markdown"},
+    {"name": "copy-fence", "aliases": [], "args": "", "desc": "Copy the last final answer inside a fenced code block"},
+    {"name": "new", "aliases": [], "args": "", "desc": "Start a new session"},
+    {"name": "clear", "aliases": [], "args": "", "desc": "Clear the conversation and screen"},
+    {"name": "compact", "aliases": [], "args": "", "desc": "Compact the conversation context (keep recent turns)"},
+    {"name": "init", "aliases": [], "args": "", "desc": "Ask the agent to create an AGENTS.md guide for this project"},
+    {"name": "review", "aliases": [], "args": "[commit|branch|pr]", "desc": "Ask the agent to review current git changes"},
+    {"name": "stats", "aliases": [], "args": "", "desc": "Show session tokens, speed, cost, model, agent and permission mode"},
+    {"name": "settings", "aliases": [], "args": "", "desc": "Open settings: theme, agent, permission mode"},
+    {"name": "help", "aliases": [], "args": "", "desc": "Show all commands and keyboard shortcuts"},
+    {"name": "quit", "aliases": ["exit", "q"], "args": "", "desc": "Exit Granite-Basalt"},
+]
+
+COMMAND_BY_NAME: dict[str, dict] = {}
+for _cmd in COMMANDS:
+    COMMAND_BY_NAME[_cmd["name"]] = _cmd
+    for _alias in _cmd.get("aliases") or []:
+        COMMAND_BY_NAME[_alias] = _cmd
+
+# Built-in rough USD-per-million-token prices for online models.  Local endpoints
+# and models with a provider `input_price`/`output_price` override are exact.
+DEFAULT_PRICES = [
+    ("gpt-4o-mini", 0.15, 0.60), ("gpt-4o", 2.50, 10.0), ("gpt-4.1-mini", 0.40, 1.60),
+    ("gpt-4.1", 2.00, 8.00), ("gpt-5-mini", 0.25, 2.00), ("gpt-5", 1.25, 10.0),
+    ("o4-mini", 1.10, 4.40), ("o3", 2.00, 8.00), ("o1", 15.0, 60.0),
+    ("deepseek-chat", 0.27, 1.10), ("deepseek-reasoner", 0.55, 2.19), ("deepseek", 0.27, 1.10),
+    ("claude-3-5-haiku", 0.80, 4.00), ("claude-haiku", 0.80, 4.00),
+    ("claude-sonnet", 3.00, 15.0), ("claude-opus", 15.0, 75.0), ("claude", 3.00, 15.0),
+    ("gemini-2.5-flash-lite", 0.10, 0.40), ("gemini-2.5-flash", 0.30, 2.50), ("gemini", 0.30, 2.50),
+    ("qwen", 0.20, 0.60), ("llama", 0.20, 0.20), ("mistral", 0.20, 0.60), ("grok", 2.00, 10.0),
+]
 
 
 def load_config() -> dict:
@@ -179,6 +259,10 @@ def load_config() -> dict:
         save_config(cfg)
     if not isinstance(cfg.get("providers"), list):
         cfg["providers"] = []
+    if cfg.get("permission_mode") not in ("ask", "approve", "auto"):
+        cfg["permission_mode"] = "approve"
+    if cfg.get("agent") not in ("build", "plan", "ask"):
+        cfg["agent"] = "build"
     return cfg
 
 
@@ -383,9 +467,9 @@ def fetch_model_ids(base_url: str, api_key: str = "", timeout: float = 4.0) -> l
     return uniq
 
 
-def read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_reason):
+def read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_reason, on_meta=None):
     """Read an OpenAI chat/completions SSE response.  Returns nothing; mutates
-    tool call fragments via callbacks."""
+    tool call fragments via callbacks and forwards usage/timings via on_meta."""
     content_type = (resp.headers.get("Content-Type") or "").lower()
     if "text/event-stream" not in content_type:
         raw = resp.read().decode("utf-8", "replace")
@@ -395,6 +479,8 @@ def read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_rea
             raise RuntimeError(f"server returned non-JSON response: {raw[:300]}")
         if data.get("error"):
             raise RuntimeError(str(data["error"].get("message") if isinstance(data["error"], dict) else data["error"]))
+        if on_meta is not None:
+            on_meta(data.get("usage"), data.get("timings"))
         for ch in data.get("choices") or []:
             msg = ch.get("message") or {}
             if msg.get("reasoning_content"):
@@ -422,6 +508,8 @@ def read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_rea
         if data.get("error"):
             err = data["error"]
             raise RuntimeError(err.get("message", str(err)) if isinstance(err, dict) else str(err))
+        if on_meta is not None and (data.get("usage") is not None or data.get("timings") is not None):
+            on_meta(data.get("usage"), data.get("timings"))
         for ch in data.get("choices") or []:
             delta = ch.get("delta") or {}
             rc = delta.get("reasoning_content")
@@ -819,6 +907,152 @@ def execute_tool(cwd: str, name: str, args: dict, skills: list[Skill]) -> tuple[
         return (f"ERROR: {e}", False)
 
 
+RISKY_TOOLS = {"write", "edit", "patch", "bash", "shell"}
+
+
+def needs_permission(mode: str, tool_name: str) -> bool:
+    if mode == "auto":
+        return False
+    if mode == "ask":
+        return True
+    # "approve": only actions that look risky (file modifications and shell commands)
+    return tool_name in RISKY_TOOLS
+
+
+def tools_for_agent(agent_id: str) -> list[dict]:
+    if agent_id == "ask":
+        return []
+    if agent_id == "plan":
+        allowed = {"read", "glob", "grep", "webfetch", "websearch", "skill"}
+        return [t for t in TOOL_SPECS if t["function"]["name"] in allowed]
+    return TOOL_SPECS
+
+
+def is_local_base(base_url: str | None) -> bool:
+    if not base_url:
+        return False
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def model_prices(cfg: dict, model: str | None, base_url: str | None) -> tuple[float, float]:
+    """USD per million input/output tokens.  Local endpoints are always free."""
+    if not model or is_local_base(base_url):
+        return (0.0, 0.0)
+    m = model.lower()
+    # Explicit per-provider prices (from /provider add ... input$ output$)
+    try:
+        target = normalize_base(base_url or "")
+        for prov in cfg.get("providers") or []:
+            if (isinstance(prov, dict) and prov.get("input_price") is not None
+                    and normalize_base(str(prov.get("base_url") or "")) == target):
+                return (float(prov["input_price"]), float(prov.get("output_price", 0.0)))
+    except Exception:
+        pass
+    pricing = cfg.get("pricing") or {}
+    if isinstance(pricing, dict):
+        for key, val in pricing.items():
+            if m.startswith(str(key).lower()) or str(key).lower() in m:
+                try:
+                    if isinstance(val, dict):
+                        return (float(val.get("input", 0.0)), float(val.get("output", 0.0)))
+                    if isinstance(val, (list, tuple)) and len(val) >= 2:
+                        return (float(val[0]), float(val[1]))
+                except Exception:
+                    pass
+    for prefix, pin, pout in DEFAULT_PRICES:
+        if prefix in m:
+            return (pin, pout)
+    return (0.50, 1.50)  # conservative generic online estimate
+
+
+def estimate_cost_usd(cfg: dict, model: str | None, base_url: str | None, prompt_tokens: int, completion_tokens: int) -> float:
+    pin, pout = model_prices(cfg, model, base_url)
+    if pin == 0.0 and pout == 0.0:
+        return 0.0
+    return (prompt_tokens / 1_000_000.0) * pin + (completion_tokens / 1_000_000.0) * pout
+
+
+def command_suggestions(text: str) -> list[dict]:
+    """OpenCode-style slash completion: active while typing a command name ('/' ... no space)."""
+    if not text.startswith("/") or " " in text:
+        return []
+    q = text[1:].lower()
+    ranked: list[tuple[int, str, dict]] = []
+    for cmd in COMMANDS:
+        name = cmd["name"].lower()
+        aliases = [a.lower() for a in cmd.get("aliases") or []]
+        desc = cmd["desc"].lower()
+        if q == "":
+            score = 0
+        elif name.startswith(q):
+            score = 1
+        elif any(a.startswith(q) for a in aliases):
+            score = 2
+        elif q in name or any(q in a for a in aliases):
+            score = 3
+        elif q in desc:
+            score = 4
+        else:
+            continue
+        ranked.append((score, name, cmd))
+    ranked.sort(key=lambda x: (x[0], x[1]))
+    return [c for _, _, c in ranked]
+
+
+def clipboard_image_png() -> bytes | None:
+    if not IS_WINDOWS:
+        for cmd in (["wl-paste", "-t", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
+            try:
+                if not shutil.which(cmd[0]):
+                    continue
+                p = subprocess.run(cmd, capture_output=True, timeout=10)
+                if p.returncode == 0 and p.stdout:
+                    return p.stdout
+            except Exception:
+                continue
+        return None
+    script = (
+        "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; "
+        "$img=[System.Windows.Forms.Clipboard]::GetImage(); if ($img -eq $null) { exit 1 }; "
+        "$ms=New-Object System.IO.MemoryStream; $img.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png); "
+        "[Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))"
+    )
+    try:
+        p = subprocess.run(["powershell.exe", "-NoProfile", "-Sta", "-Command", script],
+                           capture_output=True, text=True, timeout=20,
+                           creationflags=CREATE_NO_WINDOW)
+        if p.returncode == 0 and p.stdout.strip():
+            return base64.b64decode(p.stdout.strip())
+    except Exception:
+        pass
+    return None
+
+
+def clipboard_text() -> str | None:
+    if not IS_WINDOWS:
+        for cmd in (["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-o"], ["xsel", "--clipboard", "--output"], ["pbpaste"]):
+            try:
+                if not shutil.which(cmd[0]):
+                    continue
+                p = subprocess.run(cmd, capture_output=True, timeout=10)
+                if p.returncode == 0 and p.stdout:
+                    return p.stdout.decode("utf-8", "replace")
+            except Exception:
+                continue
+        return None
+    script = "Add-Type -AssemblyName System.Windows.Forms; [Console]::Out.Write([System.Windows.Forms.Clipboard]::GetText())"
+    try:
+        p = subprocess.run(["powershell.exe", "-NoProfile", "-Sta", "-Command", script],
+                           capture_output=True, text=True, timeout=20,
+                           creationflags=CREATE_NO_WINDOW)
+        if p.returncode == 0 and p.stdout:
+            return p.stdout
+    except Exception:
+        pass
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Server manager for locally started `.basalt` models
 # ---------------------------------------------------------------------------
@@ -974,11 +1208,16 @@ def kill_process_tree(proc: subprocess.Popen | None):
 # ---------------------------------------------------------------------------
 # Agent worker
 # ---------------------------------------------------------------------------
-def build_system_prompt(cwd: str, skills: list[Skill], effort: str) -> str:
+def build_system_prompt(cwd: str, skills: list[Skill], effort: str, agent_id: str = "build") -> str:
     skill_lines = "\n".join(f"- {s.name}: {s.description}" for s in skills) or "- (none installed)"
+    agent_rules = {
+        "build": "You are the Build agent. You may inspect files, edit code, run commands, browse the web and load skills.",
+        "plan": "You are the Plan agent. Plan carefully using read-only tools (read, glob, grep, webfetch, websearch, skill). Do not edit files or run shell commands.",
+        "ask": "You are the Ask agent. Answer directly from your knowledge without using tools.",
+    }.get(agent_id, "")
     return (
         f"You are {APP_NAME}, a capable terminal coding agent running on the user's machine.\n"
-        f"Workspace: {cwd}\nPlatform: {sys.platform}\n"
+        f"{agent_rules}\nWorkspace: {cwd}\nPlatform: {sys.platform}\n"
         "Use the provided tools to inspect files, edit code, run commands, fetch web pages and load skills. "
         "Prefer reading files before editing them. Be concise and accurate. When you have finished the user's task, "
         "give a clear final answer in Markdown; it will be shown in a copyable Final Answer card.\n"
@@ -992,6 +1231,9 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
                  cwd: str):
     history = json.loads(json.dumps(history))  # copy
     effort = cfg.get("reasoning_effort", "none")
+    perm_mode = cfg.get("permission_mode", "approve")
+    agent_id = cfg.get("agent", "build")
+    tools = tools_for_agent(agent_id)
     max_tokens = int(cfg.get("max_tokens") or 8192)
     temperature = float(cfg.get("temperature") if cfg.get("temperature") is not None else 0.6)
     url = base_url.rstrip("/") + "/chat/completions"
@@ -1006,8 +1248,10 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
             payload = {
                 "model": model, "messages": messages, "stream": True,
                 "temperature": temperature, "max_tokens": max_tokens,
-                "tools": TOOL_SPECS, "tool_choice": "auto",
             }
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
             if effort and effort != "default":
                 payload["reasoning_effort"] = effort
             payload["chat_template_kwargs"] = {"enable_thinking": effort not in ("none", "off", "")}
@@ -1021,8 +1265,13 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
             reasoning_parts: list[str] = []
             tool_calls: dict[int, dict] = {}
             finish = {"reason": None}
+            meta: dict = {}
+            req_t0 = time.time()
+            first_tok = {"t": None}
 
             def on_delta(kind, text):
+                if first_tok["t"] is None and text:
+                    first_tok["t"] = time.time()
                 if kind == "content":
                     content_parts.append(text)
                 else:
@@ -1030,6 +1279,8 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
                 ui_queue.put(("delta", gen, kind, text))
 
             def on_tool_delta(idx, tcid, name, args):
+                if first_tok["t"] is None:
+                    first_tok["t"] = time.time()
                 tc = tool_calls.setdefault(int(idx), {"id": "", "name": "", "arguments": ""})
                 if tcid and not tc["id"]:
                     tc["id"] = tcid
@@ -1041,9 +1292,15 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
             def on_finish_reason(r):
                 finish["reason"] = r
 
+            def on_meta(usage, timings):
+                if isinstance(usage, dict):
+                    meta["usage"] = dict(meta.get("usage") or {}, **usage)
+                if isinstance(timings, dict):
+                    meta["timings"] = dict(meta.get("timings") or {}, **timings)
+
             try:
                 with urllib.request.urlopen(req, timeout=600) as resp:
-                    read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_reason)
+                    read_sse_response(resp, cancel_event, on_delta, on_tool_delta, on_finish_reason, on_meta)
             except urllib.error.HTTPError as e:
                 body = ""
                 try:
@@ -1053,6 +1310,31 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
                 raise RuntimeError(f"HTTP {e.code} {e.reason}: {body}")
             except urllib.error.URLError as e:
                 raise RuntimeError(f"Cannot reach {url}: {e.reason}")
+            except (ConnectionResetError, ConnectionAbortedError) as e:
+                # Basalt closes the SSE socket with Connection: close; Windows can surface the close as a
+                # reset after the last chunk.  Keep the answer if any content/usage arrived.
+                if not content_parts and not reasoning_parts and not tool_calls and not meta:
+                    raise RuntimeError(f"Connection reset by server: {e}")
+
+            req_end = time.time()
+            usage = meta.get("usage") or {}
+            timings = meta.get("timings") or {}
+            prompt_tok = int(usage.get("prompt_tokens") or 0)
+            completion_tok = int(usage.get("completion_tokens") or 0)
+            prefill_tps = timings.get("prompt_per_second")
+            decode_tps = timings.get("predicted_per_second")
+            if prefill_tps is None and prompt_tok > 0 and first_tok["t"] is not None:
+                dt = first_tok["t"] - req_t0
+                if dt > 0:
+                    prefill_tps = prompt_tok / dt
+            if decode_tps is None and completion_tok > 0 and first_tok["t"] is not None:
+                dt = req_end - first_tok["t"]
+                if dt > 0:
+                    decode_tps = completion_tok / dt
+            if prompt_tok or completion_tok:
+                ui_queue.put(("usage", gen, prompt_tok, completion_tok,
+                              float(prefill_tps) if prefill_tps is not None else None,
+                              float(decode_tps) if decode_tps is not None else None))
 
             if cancel_event.is_set():
                 ui_queue.put(("info", gen, "Generation cancelled."))
@@ -1087,7 +1369,7 @@ def agent_worker(ui_queue: queue.Queue, gen: int, history: list[dict], system_pr
                     else:
                         raw_args_err = None
                     ui_queue.put(("tool_start", gen, name, raw_args))
-                    if name in MUTATING_TOOLS:
+                    if needs_permission(perm_mode, name):
                         allow = ask_permission(ui_queue, gen, name, raw_args)
                         if not allow:
                             output, ok = "Permission denied by the user.", False
@@ -1308,6 +1590,8 @@ class KeyReader:
             return ("key", "ctrl_c")
         if ch == "\x19":
             return ("key", "ctrl_y")
+        if ch == "\x16":
+            return ("key", "ctrl_v")
         if ch == "\x11":
             return ("key", "ctrl_q")
         if ch == "\x1b":
@@ -1364,6 +1648,14 @@ class App:
         self.server_launch_gen = 0
         self.last_ctrl_c = 0.0
         self.initials_done = False
+        self.permission_mode = self.cfg.get("permission_mode", "approve")
+        self.agent = self.cfg.get("agent", "build")
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
+        self.last_prefill_tps: float | None = None
+        self.last_decode_tps: float | None = None
+        self.total_cost_usd = 0.0
+        self.ac_index = 0
 
         # args: optional initial server / model
         if getattr(args, "base_url", None):
@@ -1417,7 +1709,17 @@ class App:
     def save_session(self):
         try:
             tmp = self.session_path().with_suffix(".tmp")
-            tmp.write_text(json.dumps({"history": self.history}, ensure_ascii=False), encoding="utf-8")
+            data = {
+                "history": self.history,
+                "stats": {
+                    "prompt_tokens": self.total_prompt_tokens,
+                    "completion_tokens": self.total_completion_tokens,
+                    "last_prefill_tps": self.last_prefill_tps,
+                    "last_decode_tps": self.last_decode_tps,
+                    "cost_usd": self.total_cost_usd,
+                },
+            }
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self.session_path())
         except Exception:
             pass
@@ -1434,6 +1736,13 @@ class App:
             if not isinstance(hist, list) or not hist:
                 return
             self.history = hist
+            stats = data.get("stats") or {}
+            if isinstance(stats, dict):
+                self.total_prompt_tokens = int(stats.get("prompt_tokens") or 0)
+                self.total_completion_tokens = int(stats.get("completion_tokens") or 0)
+                self.last_prefill_tps = stats.get("last_prefill_tps")
+                self.last_decode_tps = stats.get("last_decode_tps")
+                self.total_cost_usd = float(stats.get("cost_usd") or 0.0)
             self.add_info("Restored previous session (use /new to start fresh).")
             for m in hist:
                 role = m.get("role")
@@ -1461,6 +1770,12 @@ class App:
         self.history = []
         self.items = []
         self.last_final_raw = ""
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
+        self.last_prefill_tps = None
+        self.last_decode_tps = None
+        self.total_cost_usd = 0.0
+        self.ac_index = 0
         self.save_session()
         self.add_info("New conversation. /models to choose a model.")
         self.dirty = True
@@ -1586,7 +1901,7 @@ class App:
         self.cancel_event = threading.Event()
         self.status = f"Thinking... · {self.model}"
         self.dirty = True
-        sys_prompt = build_system_prompt(self.cwd, self.skills, self.cfg.get("reasoning_effort", "none"))
+        sys_prompt = build_system_prompt(self.cwd, self.skills, self.cfg.get("reasoning_effort", "none"), self.agent)
         cfg_copy = json.loads(json.dumps(self.cfg))
         threading.Thread(
             target=agent_worker,
@@ -1608,27 +1923,217 @@ class App:
         self.add_info(self.status + ("" if ok else " (install clip/xclip/pbcopy)"))
         self.dirty = True
 
+    def send_prompt_text(self, prompt: str):
+        if not self.base_url or not self.model:
+            self.add_info("No model selected. Use /models to choose a local .basalt model or an online provider.")
+            return
+        if self.busy:
+            self.add_info("Still generating; press Ctrl+C to cancel.")
+            return
+        self.input = prompt
+        self.cursor = len(prompt)
+        self.submit_input()
+
+    def change_directory(self, rest: str):
+        p = rest.strip().strip('"').strip("'")
+        if not p:
+            self.add_info("Usage: /cd <path>  (current: " + self.cwd + ")")
+            return
+        path = Path(os.path.expanduser(p))
+        if not path.is_absolute():
+            path = Path(self.cwd) / path
+        try:
+            path = path.resolve()
+            if not path.is_dir():
+                self.add_error(f"Not a directory: {path}")
+                return
+            self.cwd = str(path)
+            self.skills = discover_skills(path)
+            self.status = f"Working directory: {self.cwd}"
+            self.add_info(f"Working directory changed to {self.cwd}")
+            self.dirty = True
+        except Exception as e:
+            self.add_error(f"Cannot change directory: {e}")
+
+    def compact_history(self):
+        if self.busy:
+            self.add_info("Cancel the current generation first (Ctrl+C).")
+            return
+        if len(self.history) <= 4:
+            self.add_info("Conversation is already compact.")
+            return
+        keep = self.history[-6:]
+        while keep and keep[0].get("role") != "user":
+            keep = keep[1:]
+        if not keep:
+            keep = self.history[-2:]
+        removed = len(self.history) - len(keep)
+        self.history = keep
+        self.save_session()
+        self.add_info(f"Compacted conversation context: kept the latest {len(keep)} messages (removed {removed}).")
+        self.status = "Context compacted"
+        self.dirty = True
+
+    def usage_metrics_text(self, compact: bool = False) -> str:
+        total = self.total_prompt_tokens + self.total_completion_tokens
+        pp = f"{self.last_prefill_tps:.0f}" if self.last_prefill_tps is not None else "—"
+        tg = f"{self.last_decode_tps:.1f}" if self.last_decode_tps is not None else "—"
+        cost = f"${self.total_cost_usd:.4f}"
+        if compact:
+            if total >= 10000:
+                tok_s = f"{total / 1000:.1f}k"
+            elif total >= 1000:
+                tok_s = f"{total / 1000:.2f}k"
+            else:
+                tok_s = str(total)
+            return f"tok {tok_s} · P {pp} t/s · D {tg} t/s · {cost}"
+        return f"tok {total:,} · prefill {pp} t/s · decode {tg} t/s · {cost}"
+
+    def show_stats(self):
+        agent = next((a for a in AGENTS if a["id"] == self.agent), AGENTS[0])
+        perm = next((p for p in PERMISSION_MODES if p["id"] == self.permission_mode), PERMISSION_MODES[1])
+        pin, pout = model_prices(self.cfg, self.model, self.base_url)
+        price_note = "local / free" if is_local_base(self.base_url) else f"~${pin:g}/M input, ${pout:g}/M output (estimate)"
+        lines = [
+            f"Model      : {self.model or '(none)'} @ {self.base_url or '(none)'}",
+            f"Workspace  : {self.cwd}",
+            f"Agent      : {agent['name']} ({agent['id']})",
+            f"Permission : {perm['name']} — {perm['description']}",
+            f"Reasoning  : {self.cfg.get('reasoning_effort', 'none')} · Max tokens: {self.cfg.get('max_tokens', 8192)}",
+            f"Tokens     : {self.total_prompt_tokens:,} prompt + {self.total_completion_tokens:,} completion = {self.total_prompt_tokens + self.total_completion_tokens:,} total",
+            f"Speed      : prefill {self.usage_metrics_text(False).split('prefill ')[1].split(' · decode')[0]} · decode {self.last_decode_tps:.1f} t/s" if self.last_decode_tps is not None else "Speed      : (no request yet)",
+            f"Cost       : ${self.total_cost_usd:.4f} ({price_note})",
+        ]
+        self.add_info("\n".join(lines))
+
+    def open_text_input_modal(self, title: str, hint: str, callback: tuple, mask: bool = False, value: str = ""):
+        self.modal = {"type": "input", "title": title, "hint": hint, "callback": callback,
+                      "mask": mask, "value": value, "cursor": len(value)}
+        self.dirty = True
+
+    def open_agents_modal(self):
+        idx = next((i for i, a in enumerate(AGENTS) if a["id"] == self.agent), 0)
+        self.modal = {"type": "agents", "index": idx}
+        self.dirty = True
+
+    def open_permissions_modal(self):
+        idx = next((i for i, p in enumerate(PERMISSION_MODES) if p["id"] == self.permission_mode), 1)
+        self.modal = {"type": "permissions", "index": idx}
+        self.dirty = True
+
+    def open_connect_modal(self):
+        self.modal = {"type": "connect", "index": 0}
+        self.dirty = True
+
+    def open_settings_modal(self):
+        self.modal = {"type": "settings", "index": 0}
+        self.dirty = True
+
+    def select_agent(self, agent_id: str):
+        self.agent = agent_id
+        self.cfg["agent"] = agent_id
+        save_config(self.cfg)
+        a = next((x for x in AGENTS if x["id"] == agent_id), AGENTS[0])
+        self.status = f"Agent: {a['name']}"
+        self.add_info(f"Agent switched to {a['name']}: {a['description']}")
+        self.dirty = True
+
+    def select_permission_mode(self, mode_id: str):
+        self.permission_mode = mode_id
+        self.cfg["permission_mode"] = mode_id
+        save_config(self.cfg)
+        p = next((x for x in PERMISSION_MODES if x["id"] == mode_id), PERMISSION_MODES[1])
+        self.status = f"Permission: {p['name']}"
+        self.add_info(f"Permission mode: {p['name']} — {p['description']}")
+        self.dirty = True
+
+    def add_provider(self, name: str, base_url: str, api_key: str = "", input_price: float | None = None,
+                     output_price: float | None = None):
+        url = normalize_base(base_url)
+        provs = [p for p in (self.cfg.get("providers") or []) if str(p.get("name", "")).lower() != name.lower()]
+        entry = {"name": name, "base_url": url, "api_key": api_key or ""}
+        if input_price is not None and output_price is not None:
+            entry["input_price"] = float(input_price)
+            entry["output_price"] = float(output_price)
+        provs.append(entry)
+        self.cfg["providers"] = provs
+        save_config(self.cfg)
+        self.add_info(f"Provider connected: {name} ({url}). Refreshing models...")
+        self.refresh_models()
+
+    def do_modal_input_submit(self):
+        m = self.modal
+        if not m or m.get("type") != "input":
+            return
+        value = str(m.get("value", "")).strip()
+        cb = m.get("callback") or ()
+        kind = cb[0] if cb else ""
+        if kind == "connect_key":
+            preset = cb[1]
+            key = value
+            url = preset.get("base_url") or ""
+            if preset.get("custom"):
+                if not key:
+                    self.add_info("Usage: enter a base URL first, or use /provider add <name> <url> [key]")
+                    return
+                # custom flow: first field is URL, then ask for API key in a second input
+                self.open_text_input_modal("Connect custom endpoint — API key", "API key (optional, Enter to skip)", ("connect_custom_key", key), mask=True)
+                return
+            if preset.get("needs_key") and not key:
+                self.add_info(f"API key is required to connect {preset['name']}. (Esc to cancel)")
+                return
+            self.modal = None
+            self.add_provider(preset["name"], url, key)
+            self.open_models_modal()
+        elif kind == "connect_custom_key":
+            url = str(cb[1])
+            self.modal = None
+            self.add_provider("Custom", url, value)
+            self.open_models_modal()
+        elif kind == "custom_url":
+            if not value:
+                return
+            self.modal = None
+            self.add_provider("Custom", value, "")
+            self.open_models_modal()
+        elif kind == "provider_key":
+            # not used by presets, kept for future OAuth-style flows
+            self.modal = None
+
     def handle_command(self, text: str):
         parts = text.split()
         cmd = parts[0].lower()
+        canon = COMMAND_BY_NAME.get(cmd.lstrip("/"), {}).get("name", cmd.lstrip("/"))
         rest = text[len(parts[0]):].strip()
         args = parts[1:]
-        if cmd in ("/quit", "/exit", "/q"):
+        if canon in ("quit", "exit", "q"):
             self.running = False
-        elif cmd == "/help":
-            self.add_info(
-                "Commands: /models  /model  /provider add <name> <base_url> [api_key] | list | remove <name> | "
-                "/theme [name|random]  /think <none|low|medium|high>  /max-tokens <N>  /image <path>|clear  "
-                "/skills  /copy  /copy-fence  /new  /clear  /quit\n"
-                "Keys: Enter send · PgUp/PgDn scroll · Ctrl+C cancel/quit · Ctrl+Y copy final answer"
-            )
-        elif cmd in ("/models", "/model"):
+        elif canon == "help":
+            lines = ["Commands (type / for the autocomplete list):"]
+            for c in COMMANDS:
+                arg = (" " + c["args"]) if c.get("args") else ""
+                lines.append(f"  /{c['name']}{arg} — {c['desc']}")
+            lines.append("")
+            lines.append("Keys: Enter send · / opens command search · ↑/↓ pick in lists · PgUp/PgDn scroll · "
+                         "Ctrl+V paste text/image · Ctrl+Y copy final answer · Ctrl+C cancel/quit")
+            self.add_info("\n".join(lines))
+        elif canon == "models":
             self.open_models_modal()
-        elif cmd == "/provider":
+        elif canon == "agents":
+            self.open_agents_modal()
+        elif canon == "permissions":
+            self.open_permissions_modal()
+        elif canon == "connect":
+            self.open_connect_modal()
+        elif canon == "settings":
+            self.open_settings_modal()
+        elif canon == "cd":
+            self.change_directory(rest)
+        elif canon == "provider":
             self.cmd_provider(rest)
-        elif cmd == "/theme":
+        elif canon == "theme":
             self.cmd_theme(rest)
-        elif cmd == "/think":
+        elif canon == "think":
             val = (rest or "").lower().strip()
             if val not in ("none", "low", "medium", "high", "default"):
                 self.add_info("Usage: /think none|low|medium|high")
@@ -1637,7 +2142,7 @@ class App:
                 save_config(self.cfg)
                 self.status = f"Reasoning effort: {val}"
                 self.dirty = True
-        elif cmd in ("/max-tokens", "/max"):
+        elif canon == "max-tokens":
             try:
                 n = int(rest)
                 if not (64 <= n <= 131072):
@@ -1648,21 +2153,44 @@ class App:
                 self.dirty = True
             except Exception:
                 self.add_info(f"Usage: /max-tokens N (current {self.cfg.get('max_tokens')})")
-        elif cmd == "/image":
+        elif canon == "image":
             self.cmd_image(rest)
-        elif cmd == "/skills":
+        elif canon == "skills":
             if not self.skills:
                 self.add_info("No skills found. Add SKILL.md under .granite-basalt/skills/<name>/SKILL.md")
             else:
                 self.add_info("Skills:\n" + "\n".join(f"  • {s.name}: {s.description}" for s in self.skills))
-        elif cmd == "/copy":
+        elif canon == "skill":
+            name = rest.strip()
+            if not name:
+                self.add_info("Usage: /skill <name> (see /skills)")
+            else:
+                out = tool_skill(self.cwd, {"name": name}, self.skills)
+                self.add_info(out)
+        elif canon == "copy":
             self.copy_last(False)
-        elif cmd == "/copy-fence":
+        elif canon == "copy-fence":
             self.copy_last(True)
-        elif cmd in ("/new", "/clear"):
+        elif canon in ("new", "clear"):
             self.new_session()
+        elif canon == "compact":
+            self.compact_history()
+        elif canon == "stats":
+            self.show_stats()
+        elif canon == "init":
+            self.send_prompt_text(
+                "Inspect this repository and create or update a concise AGENTS.md file at the project root. "
+                "Include build/test commands, architecture, coding conventions and important gotchas. "
+                "Read existing files first; do not invent commands."
+            )
+        elif canon == "review":
+            scope = rest.strip() or "uncommitted changes"
+            self.send_prompt_text(
+                f"Review the current git changes ({scope}). Inspect the diff and affected files, then report "
+                "bugs, risks, regressions and missing tests with file/line references. Do not modify files unless asked."
+            )
         else:
-            self.add_info(f"Unknown command {cmd}. Try /help")
+            self.add_info(f"Unknown command /{cmd.lstrip('/')}. Type / for the command list or /help.")
 
     def cmd_provider(self, rest: str):
         parts = rest.split()
@@ -1673,19 +2201,23 @@ class App:
                 self.add_info("No providers configured. Use /provider add <name> <base_url> [api_key]")
             else:
                 self.add_info("Providers:\n" + "\n".join(
-                    f"  • {p.get('name')}: {p.get('base_url')} (key {'set' if p.get('api_key') else 'none'})" for p in provs))
+                    f"  • {p.get('name')}: {p.get('base_url')} (key {'set' if p.get('api_key') else 'none'}"
+                    + (f", ${p.get('input_price')}/${p.get('output_price')} per Mtok" if p.get('input_price') is not None else "")
+                    + ")" for p in provs))
         elif sub == "add":
             if len(parts) < 3:
-                self.add_info("Usage: /provider add <name> <base_url> [api_key]")
+                self.add_info("Usage: /provider add <name> <base_url> [api_key] [input_usd_per_mtok output_usd_per_mtok]")
                 return
             name, url = parts[1], normalize_base(parts[2])
             key = parts[3] if len(parts) > 3 else ""
-            provs = [p for p in (self.cfg.get("providers") or []) if str(p.get("name", "")).lower() != name.lower()]
-            provs.append({"name": name, "base_url": url, "api_key": key})
-            self.cfg["providers"] = provs
-            save_config(self.cfg)
-            self.add_info(f"Provider added: {name} ({url}). Refreshing models...")
-            self.refresh_models()
+            pin = pout = None
+            try:
+                if len(parts) >= 6:
+                    pin, pout = float(parts[4]), float(parts[5])
+            except ValueError:
+                self.add_info("Harga harus berupa angka USD per 1 juta token.")
+                return
+            self.add_provider(name, url, key, pin, pout)
         elif sub == "remove":
             if len(parts) < 2:
                 self.add_info("Usage: /provider remove <name>")
@@ -1714,6 +2246,36 @@ class App:
         self.add_info(f"Theme changed to {match}")
         self.dirty = True
 
+    def attach_image_bytes(self, raw: bytes, mime: str, path_label: str):
+        if len(raw) > 24 * 1024 * 1024:
+            self.add_error("Image is larger than 24 MiB")
+            return False
+        b64 = base64.b64encode(raw).decode("ascii")
+        self.pending_images.append({"path": path_label, "mime": mime,
+                                    "data_uri": f"data:{mime};base64,{b64}", "size": len(raw)})
+        self.status = f"Attached image: {Path(path_label).name} ({len(raw) // 1024} KiB) · /image clear to remove"
+        self.add_info(f"Image attached to next message: {path_label} ({mime}, {len(raw) // 1024} KiB)")
+        self.dirty = True
+        return True
+
+    def attach_image_file(self, path: Path) -> bool:
+        if not path.is_file():
+            self.add_error(f"Image not found: {path}")
+            return False
+        ext = path.suffix.lower()
+        mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+                ".gif": "image/gif", ".bmp": "image/bmp"}.get(ext)
+        if not mime:
+            mime = mimetypes.guess_type(str(path))[0] or ""
+            if not mime.startswith("image/"):
+                self.add_error("Unsupported image type (use png/jpg/jpeg/webp/gif/bmp)")
+                return False
+        try:
+            return self.attach_image_bytes(path.read_bytes(), mime, str(path))
+        except Exception as e:
+            self.add_error(f"Cannot read image: {e}")
+            return False
+
     def cmd_image(self, rest: str):
         if rest.strip().lower() in ("clear", "none"):
             self.pending_images = []
@@ -1722,35 +2284,42 @@ class App:
             return
         p = rest.strip().strip('"').strip("'")
         if not p:
-            self.add_info("Usage: /image <path to image> (or /image clear)")
+            self.add_info("Usage: /image <path to image> (or /image clear, or Ctrl+V to paste from clipboard)")
             return
         path = Path(os.path.expanduser(p))
         if not path.is_absolute():
             path = Path(self.cwd) / path
-        if not path.is_file():
-            self.add_error(f"Image not found: {path}")
+        self.attach_image_file(path)
+
+    def paste_clipboard(self):
+        """Ctrl+V: paste an image from the clipboard if one is present, otherwise paste text."""
+        img = clipboard_image_png()
+        if img:
+            d = cache_dir() / "pasted"
+            d.mkdir(parents=True, exist_ok=True)
+            path = d / f"paste-{int(time.time() * 1000)}.png"
+            try:
+                path.write_bytes(img)
+            except Exception:
+                pass
+            self.attach_image_bytes(img, "image/png", str(path))
             return
-        ext = path.suffix.lower()
-        mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
-                ".gif": "image/gif", ".bmp": "image/bmp"}.get(ext)
-        if not mime:
-            mime = mimetypes.guess_type(str(path))[0] or ""
-            if not mime.startswith("image/"):
-                self.add_error("Unsupported image type (use png/jpg/jpeg/webp/gif/bmp)")
-                return
-        try:
-            raw = path.read_bytes()
-            if len(raw) > 24 * 1024 * 1024:
-                self.add_error("Image is larger than 24 MiB")
-                return
-            b64 = base64.b64encode(raw).decode("ascii")
-            self.pending_images.append({"path": str(path), "mime": mime,
-                                        "data_uri": f"data:{mime};base64,{b64}", "size": len(raw)})
-            self.status = f"Attached image: {path.name} ({len(raw) // 1024} KiB) · /image clear to remove"
-            self.add_info(f"Image attached to next message: {path} ({mime}, {len(raw) // 1024} KiB)")
+        txt = clipboard_text()
+        if txt is None:
+            self.status = "Nothing to paste (clipboard has no image or text)"
             self.dirty = True
-        except Exception as e:
-            self.add_error(f"Cannot read image: {e}")
+            return
+        txt = txt.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        if not txt:
+            self.status = "Clipboard text is empty"
+            self.dirty = True
+            return
+        self.input = self.input[: self.cursor] + txt + self.input[self.cursor:]
+        self.cursor += len(txt)
+        self.ac_index = 0
+        self.status = f"Pasted {len(txt)} characters from clipboard"
+        self.dirty = True
+
 
     # ---- modal key handling ----
     def handle_modal_key(self, ev: tuple[str, str]):
@@ -1821,6 +2390,93 @@ class App:
                     self.modal = None
                     self.launch_model_path(sel["path"])
             self.dirty = True
+        elif t in ("agents", "permissions", "connect", "settings"):
+            entries = self.modal_list_entries()
+            if val == "esc":
+                self.modal = None
+            elif val == "up" and entries:
+                m["index"] = max(0, m.get("index", 0) - 1)
+            elif val == "down" and entries:
+                m["index"] = min(len(entries) - 1, m.get("index", 0) + 1)
+            elif val == "home":
+                m["index"] = 0
+            elif val == "end" and entries:
+                m["index"] = len(entries) - 1
+            elif val == "enter" and entries:
+                idx = m.get("index", 0)
+                if t == "agents":
+                    self.modal = None
+                    self.select_agent(entries[idx]["id"])
+                elif t == "permissions":
+                    self.modal = None
+                    self.select_permission_mode(entries[idx]["id"])
+                elif t == "connect":
+                    preset = entries[idx]
+                    self.modal = None
+                    if preset.get("custom"):
+                        self.open_text_input_modal("Connect custom endpoint — Base URL",
+                                                   "https://host/v1 (OpenAI-compatible)", ("connect_key", preset))
+                    elif preset.get("needs_key"):
+                        self.open_text_input_modal(f"Connect {preset['name']} — API key",
+                                                   "Paste API key (stored locally in config.json, masked)",
+                                                   ("connect_key", preset), mask=True)
+                    else:
+                        self.add_provider(preset["name"], preset["base_url"], "")
+                        self.open_models_modal()
+                elif t == "settings":
+                    action = entries[idx]["id"]
+                    if action == "theme":
+                        self.modal = None
+                        self.cmd_theme("random")
+                    elif action == "agent":
+                        self.open_agents_modal()
+                    elif action == "permissions":
+                        self.open_permissions_modal()
+                    elif action == "think":
+                        order = ["none", "low", "medium", "high"]
+                        cur = self.cfg.get("reasoning_effort", "none")
+                        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "none"
+                        self.cfg["reasoning_effort"] = nxt
+                        save_config(self.cfg)
+                        self.modal = None
+                        self.status = f"Reasoning effort: {nxt}"
+                        self.add_info(f"Reasoning effort set to {nxt}")
+            self.dirty = True
+        elif t == "input":
+            if val == "enter":
+                self.do_modal_input_submit()
+            elif val == "esc":
+                self.modal = None
+            elif val == "backspace" and m.get("cursor", 0) > 0:
+                v = m.get("value", "")
+                c = m["cursor"]
+                m["value"] = v[: c - 1] + v[c:]
+                m["cursor"] = c - 1
+            elif val == "delete":
+                v = m.get("value", "")
+                c = m.get("cursor", 0)
+                if c < len(v):
+                    m["value"] = v[:c] + v[c + 1 :]
+            elif val == "left":
+                m["cursor"] = max(0, m.get("cursor", 0) - 1)
+            elif val == "right":
+                m["cursor"] = min(len(m.get("value", "")), m.get("cursor", 0) + 1)
+            elif val == "home":
+                m["cursor"] = 0
+            elif val == "end":
+                m["cursor"] = len(m.get("value", ""))
+            elif val == "ctrl_u":
+                m["value"] = ""
+                m["cursor"] = 0
+            elif val == "ctrl_v":
+                txt = clipboard_text()
+                if txt:
+                    txt = txt.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+                    v = m.get("value", "")
+                    c = m.get("cursor", 0)
+                    m["value"] = v[:c] + txt + v[c:]
+                    m["cursor"] = c + len(txt)
+            self.dirty = True
         elif t == "permission":
             if val in ("y", "Y", "enter"):
                 resolve_permission(m["req_id"], True)
@@ -1830,42 +2486,112 @@ class App:
                 self.modal = None
             self.dirty = True
 
+    def modal_list_entries(self) -> list[dict]:
+        m = self.modal or {}
+        t = m.get("type")
+        if t == "agents":
+            return AGENTS
+        if t == "permissions":
+            return PERMISSION_MODES
+        if t == "connect":
+            return CONNECT_PRESETS
+        if t == "settings":
+            return [
+                {"id": "permissions", "name": "Permission mode",
+                 "description": "Ask for approval, Approve for me, or Run automatically (current: "
+                                + next((p["name"] for p in PERMISSION_MODES if p["id"] == self.permission_mode), self.permission_mode) + ")"},
+                {"id": "agent", "name": "Agent",
+                 "description": "Switch agent (current: " + next((a["name"] for a in AGENTS if a["id"] == self.agent), self.agent) + ")"},
+                {"id": "theme", "name": "Theme",
+                 "description": "Change color theme (current: " + self.theme.name + "; picks a random different theme)"},
+                {"id": "think", "name": "Reasoning effort",
+                 "description": "Cycle none → low → medium → high (current: " + str(self.cfg.get("reasoning_effort", "none")) + ")"},
+            ]
+        return []
+
+    def apply_command_suggestion(self, cmd: dict):
+        if cmd.get("args"):
+            self.input = "/" + cmd["name"] + " "
+            self.cursor = len(self.input)
+            self.ac_index = 0
+            self.status = f"/{cmd['name']} {cmd['args']} — {cmd['desc']}"
+            self.dirty = True
+        else:
+            self.input = ""
+            self.cursor = 0
+            self.ac_index = 0
+            self.handle_command("/" + cmd["name"])
+
     # ---- main key handling ----
     def handle_key(self, ev: tuple[str, str]):
         kind, val = ev
         if self.modal:
-            if self.modal.get("type") != "permission" and kind == "char":
-                # ignore text while pickers open
+            t = self.modal.get("type")
+            if t == "permission":
+                if kind == "char":
+                    if val.lower() == "y":
+                        resolve_permission(self.modal["req_id"], True)
+                        self.modal = None
+                        self.dirty = True
+                    elif val.lower() == "n":
+                        resolve_permission(self.modal["req_id"], False)
+                        self.modal = None
+                        self.dirty = True
+                    return
+                self.handle_modal_key(ev)
                 return
-            if self.modal.get("type") == "permission" and kind == "char":
-                if val.lower() == "y":
-                    resolve_permission(self.modal["req_id"], True)
-                    self.modal = None
+            if t == "input":
+                if kind == "char" and val != "\t":
+                    m = self.modal
+                    v = m.get("value", "")
+                    c = m.get("cursor", len(v))
+                    m["value"] = v[:c] + val + v[c:]
+                    m["cursor"] = c + 1
                     self.dirty = True
-                elif val.lower() == "n":
-                    resolve_permission(self.modal["req_id"], False)
-                    self.modal = None
-                    self.dirty = True
+                    return
+                if kind == "char" and val == "\t":
+                    return
+                self.handle_modal_key(ev)
+                return
+            if kind == "char":
+                # numeric shortcuts for pickers: 1..9 select, y/n on permission handled above
+                if val.isdigit() and self.modal.get("type") in ("agents", "permissions", "connect", "settings"):
+                    entries = self.modal_list_entries()
+                    idx = int(val) - 1
+                    if 0 <= idx < len(entries):
+                        self.modal["index"] = idx
+                        self.handle_modal_key(("key", "enter"))
                 return
             self.handle_modal_key(ev)
             return
+        sugs = command_suggestions(self.input)
         if kind == "char":
             if val == "\t":
+                if sugs:
+                    self.ac_index = max(0, min(self.ac_index, len(sugs) - 1))
+                    self.apply_command_suggestion(sugs[self.ac_index])
                 return
             self.input = self.input[: self.cursor] + val + self.input[self.cursor :]
             self.cursor += 1
+            self.ac_index = 0
             self.dirty = True
             return
         if val == "enter":
-            self.submit_input()
+            if sugs:
+                self.ac_index = max(0, min(self.ac_index, len(sugs) - 1))
+                self.apply_command_suggestion(sugs[self.ac_index])
+            else:
+                self.submit_input()
         elif val == "backspace":
             if self.cursor > 0:
                 self.input = self.input[: self.cursor - 1] + self.input[self.cursor :]
                 self.cursor -= 1
+                self.ac_index = 0
                 self.dirty = True
         elif val == "delete":
             if self.cursor < len(self.input):
                 self.input = self.input[: self.cursor] + self.input[self.cursor + 1 :]
+                self.ac_index = 0
                 self.dirty = True
         elif val == "left":
             self.cursor = max(0, self.cursor - 1)
@@ -1879,17 +2605,25 @@ class App:
         elif val == "end":
             self.cursor = len(self.input)
             self.dirty = True
+        elif val == "up":
+            if sugs:
+                self.ac_index = max(0, min(self.ac_index, len(sugs) - 1) - 1)
+                self.dirty = True
+            else:
+                self.scroll += 3
+                self.dirty = True
+        elif val == "down":
+            if sugs:
+                self.ac_index = min(len(sugs) - 1, max(0, self.ac_index) + 1)
+                self.dirty = True
+            else:
+                self.scroll = max(0, self.scroll - 3)
+                self.dirty = True
         elif val == "pgup":
             self.scroll += 10
             self.dirty = True
         elif val == "pgdn":
             self.scroll = max(0, self.scroll - 10)
-            self.dirty = True
-        elif val == "up":
-            self.scroll += 3
-            self.dirty = True
-        elif val == "down":
-            self.scroll = max(0, self.scroll - 3)
             self.dirty = True
         elif val == "esc":
             if self.busy and self.cancel_event:
@@ -1899,7 +2633,10 @@ class App:
             elif self.input:
                 self.input = ""
                 self.cursor = 0
+                self.ac_index = 0
                 self.dirty = True
+        elif val == "ctrl_v":
+            self.paste_clipboard()
         elif val == "ctrl_y":
             self.copy_last(False)
         elif val == "ctrl_l":
@@ -1913,6 +2650,7 @@ class App:
             elif self.input:
                 self.input = ""
                 self.cursor = 0
+                self.ac_index = 0
                 self.dirty = True
             elif now - self.last_ctrl_c < 2.0:
                 self.running = False
@@ -1923,6 +2661,7 @@ class App:
         elif val == "ctrl_q":
             self.running = False
 
+
     # ---- event queue ----
     def drain_events(self):
         while True:
@@ -1931,7 +2670,19 @@ class App:
             except queue.Empty:
                 break
             tag = ev[0]
-            if tag == "delta":
+            if tag == "usage":
+                _, gen, ptok, ctok, prefill_tps, decode_tps = ev
+                if gen == self.gen:
+                    self.total_prompt_tokens += int(ptok or 0)
+                    self.total_completion_tokens += int(ctok or 0)
+                    if prefill_tps is not None:
+                        self.last_prefill_tps = float(prefill_tps)
+                    if decode_tps is not None:
+                        self.last_decode_tps = float(decode_tps)
+                    self.total_cost_usd += estimate_cost_usd(self.cfg, self.model, self.base_url,
+                                                             int(ptok or 0), int(ctok or 0))
+                    self.dirty = True
+            elif tag == "delta":
                 _, gen, kind, text = ev
                 if not self.busy or gen != self.gen:
                     continue
@@ -2146,9 +2897,11 @@ class App:
     def build_modal_lines(self, width: int, height: int) -> list[str]:
         c = self.theme
         m = self.modal or {}
+        t = m.get("type")
         out: list[str] = []
         inner_w = max(20, width - 4)
-        if m.get("type") == "models":
+
+        if t == "models":
             out.append(c.accent + BOLD + "  Select model" + RESET)
             out.append(c.dim + "  ↑/↓ move · Enter select · Esc close · /provider add <name> <url> [key]" + RESET)
             if m.get("loading") and not self.model_entries:
@@ -2183,7 +2936,7 @@ class App:
             if not self.base_url:
                 out.append("")
                 out.append(c.dim + "  No active model yet. Local server :8080 is auto-detected." + RESET)
-        elif m.get("type") == "browser":
+        elif t == "browser":
             out.append(c.accent + BOLD + "  Browse local model — .basalt files only" + RESET)
             out.append(c.dim + "  Directory: " + clip_plain(str(m.get("dir", "")), inner_w - 14) + RESET)
             out.append(c.dim + "  ↑/↓ move · Enter open/select · Backspace/← parent · Esc back" + RESET)
@@ -2209,16 +2962,105 @@ class App:
                     out.append(c.primary + BOLD + "  ❯ " + txt + RESET)
                 else:
                     out.append("    " + (c.secondary if is_dir else c.assistant) + txt + RESET)
-        elif m.get("type") == "permission":
+        elif t in ("agents", "permissions", "connect", "settings"):
+            titles = {
+                "agents": "Switch agent",
+                "permissions": "Permission mode",
+                "connect": "Connect an integration",
+                "settings": "Settings",
+            }
+            hints = {
+                "agents": "↑/↓ move · Enter select · 1-3 quick pick · Esc close",
+                "permissions": "↑/↓ move · Enter select · 1-3 quick pick · Esc close",
+                "connect": "Choose a provider/integration · Enter connect · Esc close",
+                "settings": "↑/↓ move · Enter open · Esc close",
+            }
+            out.append(c.accent + BOLD + "  " + titles[t] + RESET)
+            out.append(c.dim + "  " + hints[t] + RESET)
+            out.append("")
+            entries = self.modal_list_entries()
+            idx = m.get("index", 0)
+            max_rows = max(5, height - 7)
+            start = max(0, min(idx - max_rows // 2, max(0, len(entries) - max_rows)))
+            for i in range(start, min(len(entries), start + max_rows)):
+                e = entries[i]
+                selected = i == idx
+                if t == "connect":
+                    name = e.get("name", "")
+                    detail = e.get("base_url") or "Enter a custom OpenAI-compatible base URL"
+                else:
+                    name = e.get("name") or e.get("label") or e.get("id", "")
+                    detail = e.get("description", "")
+                    if t == "permissions" and e.get("id") == self.permission_mode:
+                        name = "● " + name
+                    if t == "agents" and e.get("id") == self.agent:
+                        name = "● " + name
+                head = f"  {'❯ ' if selected else '  '}{i + 1}. {name}"
+                out.append((c.primary + BOLD if selected else c.assistant) + head + RESET)
+                if detail:
+                    for ln in word_wrap(detail, inner_w - 8, prefix="       "):
+                        out.append((c.accent if selected else c.dim) + ln + RESET)
+            out.append("")
+            if t == "permissions":
+                cur = next((x for x in PERMISSION_MODES if x["id"] == self.permission_mode), None)
+                if cur:
+                    out.append(c.dim + "  Current: " + cur["name"] + " — " + cur["description"] + RESET)
+            elif t == "agents":
+                cur = next((x for x in AGENTS if x["id"] == self.agent), None)
+                if cur:
+                    out.append(c.dim + "  Current: " + cur["name"] + " — " + cur["description"] + RESET)
+            elif t == "connect":
+                out.append(c.dim + "  Keys are stored locally in %APPDATA%\\granite-basalt\\config.json" + RESET)
+                out.append(c.dim + "  For custom pricing: /provider add <name> <url> [key] [input$ output$] per Mtok" + RESET)
+        elif t == "permission":
+            cur = next((x for x in PERMISSION_MODES if x["id"] == self.permission_mode), None)
             out.append(c.warn + BOLD + f"  Permission required: {m.get('tool')}" + RESET)
-            out.append(c.dim + "  The model wants to run a mutating tool. Review the arguments:" + RESET)
+            out.append(c.dim + f"  Mode: {cur['name'] if cur else self.permission_mode} — {cur['description'] if cur else ''}" + RESET)
+            out.append(c.dim + "  Review the arguments:" + RESET)
             out.append("")
             for ln in str(m.get("args", "")).splitlines():
                 for chunk in hard_wrap(ln, inner_w - 4)[:6]:
                     out.append(c.code + "    " + chunk + RESET)
             out.append("")
             out.append(c.accent + "  [Y] Allow once     [N] Deny     (Enter = Allow, Esc = Deny)" + RESET)
+            out.append(c.dim + "  Tip: /permissions changes the mode (Ask for approval · Approve for me · Run automatically)" + RESET)
+        elif t == "input":
+            out.append(c.accent + BOLD + "  " + str(m.get("title", "Input")) + RESET)
+            out.append(c.dim + "  " + str(m.get("hint", "")) + RESET)
+            out.append(c.dim + "  Enter submit · Esc cancel · Ctrl+V paste text" + RESET)
+            out.append("")
+            val = str(m.get("value", ""))
+            if m.get("mask"):
+                shown = "•" * len(val)
+            else:
+                shown = val
+            # wrap input value into a visible field with a subtle background
+            avail = max(10, inner_w - 4)
+            chunks = hard_wrap(shown, avail) if shown else [""]
+            for chunk in chunks[-4:]:
+                pad = max(0, inner_w - 4 - len(chunk))
+                out.append(c.input_bg + c.input_fg + "  " + chunk + " " * pad + "  " + RESET)
         return out
+
+    def build_suggestion_lines(self, width: int, max_rows: int, sugs: list[dict], idx: int) -> list[str]:
+        c = self.theme
+        idx = max(0, min(idx, len(sugs) - 1))
+        rows = max(1, min(len(sugs), max_rows - 1))
+        start = max(0, min(idx - rows // 2, max(0, len(sugs) - rows)))
+        out: list[str] = []
+        out.append(c.dim + "  Commands  ↑↓ move · Tab/Enter select · Esc clear  (/" + str(len(sugs)) + ")" + RESET)
+        for i in range(start, min(len(sugs), start + rows)):
+            cmd = sugs[i]
+            selected = i == idx
+            arg = (" " + cmd["args"]) if cmd.get("args") else ""
+            name = f"/{cmd['name']}{arg}"
+            desc = cmd["desc"]
+            if selected:
+                line = c.primary + BOLD + "  ❯ " + name + RESET + c.accent + "  " + clip_plain(desc, max(0, width - 10 - len(name))) + RESET
+            else:
+                line = c.assistant + "    " + name + RESET + c.dim + "  " + clip_plain(desc, max(0, width - 10 - len(name))) + RESET
+            out.append(line)
+        return out[:max_rows]
 
     def render(self, width: int, height: int):
         c = self.theme
@@ -2230,15 +3072,23 @@ class App:
         ep = ""
         if self.base_url:
             ep = urllib.parse.urlsplit(self.base_url).netloc
+        agent_name = next((a["name"] for a in AGENTS if a["id"] == self.agent), self.agent)
+        perm_name = next((p["name"] for p in PERMISSION_MODES if p["id"] == self.permission_mode), self.permission_mode)
         spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[self.spinner_i % 10] if self.busy else "◆"
         left = f" {spinner} {APP_NAME} "
-        right = f"{model_txt} · {self.provider_name or ep or 'blank'} "
-        gap = max(0, width - len(left) - len(right) - 2)
+        right_full = f"{model_txt} · {self.provider_name or ep or 'blank'} · {agent_name} · {perm_name} "
+        right = right_full
+        if len(left) + len(right) + 2 > width:
+            right = clip_plain(f"{model_txt} · {self.provider_name or ep or 'blank'} · {agent_name} ", max(8, width - len(left) - 2))
+        gap = max(0, width - len(left) - len(right))
         lines.append(c.bar + BOLD + left + " " * gap + right + RESET)
         lines.append(c.border + "─" * width + RESET)
-        body_h = height - 4
+
+        # Layout: header(2) + body + input box(5: top, 3 inner, bottom) + status(1)
+        inner_h = 3
+        body_h = max(2, height - 8)
         if self.modal:
-            body = self.build_modal_lines(width, height)[:body_h]
+            body = self.build_modal_lines(width, body_h + 2)[:body_h]
             while len(body) < body_h:
                 body.append("")
             lines.extend(body)
@@ -2246,44 +3096,92 @@ class App:
             tr = self.build_transcript(width)
             if not tr:
                 tr = [c.dim + "  Start a conversation. Type a prompt, or /models to choose a model." + RESET,
-                      c.dim + "  Commands: /models  /provider  /image <path>  /theme  /skills  /copy  /help" + RESET]
+                      c.dim + "  Type / for the command list. Ctrl+V pastes text or an image from the clipboard." + RESET]
             self.scroll = max(0, min(self.scroll, max(0, len(tr) - body_h)))
             end = len(tr) - self.scroll
             start = max(0, end - body_h)
             body = tr[start:end]
             while len(body) < body_h:
                 body.append("")
-            # add scroll indicator if scrolled
             if self.scroll > 0:
-                ind = c.warn + f" ↓ scrolled {self.scroll} lines (PgDn to return) " + RESET
-                body[-1] = ind
+                body[-1] = c.warn + f"  ↓ scrolled {self.scroll} lines (PgDn to return) " + RESET
+            sugs = command_suggestions(self.input)
+            if sugs and body_h >= 2:
+                self.ac_index = max(0, min(self.ac_index, len(sugs) - 1))
+                drop = self.build_suggestion_lines(width, min(9, body_h), sugs, self.ac_index)
+                body = body[: body_h - len(drop)] + drop
             lines.extend(body)
-        # input row
-        prompt = "› "
-        avail = max(10, width - len(prompt) - 1)
+
+        # Input box: brighter background, visible left marker, 3 text rows
+        box_w = width
+        cw = max(10, box_w - 4)
         cursor = max(0, min(self.cursor, len(self.input)))
-        view_start = 0
-        if cursor > avail:
-            view_start = cursor - avail
-        view = self.input[view_start : view_start + avail]
-        img_tag = f" [{len(self.pending_images)} image(s)]" if self.pending_images else ""
-        input_line = c.primary + BOLD + prompt + RESET + c.assistant + view + RESET + c.secondary + img_tag
-        lines.append(input_line)
-        # status row
+        if self.input:
+            wrapped = hard_wrap(self.input, cw)
+        else:
+            wrapped = [""]
+        cur_line = min(len(wrapped) - 1, cursor // cw)
+        cur_col = cursor % cw if cursor < len(self.input) or len(wrapped) > 1 else len(self.input)
+        if self.input and len(self.input) % cw == 0 and cursor == len(self.input):
+            cur_line = len(wrapped) - 1
+            cur_col = cw
+        view_start = max(0, min(cur_line - inner_h + 1, max(0, len(wrapped) - inner_h)))
+        img_count = len(self.pending_images)
+        label = " Input" + (f" · {img_count} image(s)" if img_count else "") + " "
+        top = (c.border + "╭─" + c.primary + BOLD + label + RESET + c.border
+               + "─" * max(0, box_w - 3 - len(label)) + "╮" + RESET)
+        lines.append(top)
+        for row in range(inner_h):
+            li = view_start + row
+            raw = wrapped[li] if li < len(wrapped) else ""
+            if not self.input and row == 0:
+                text = "Type a message or / for commands · Ctrl+V paste text/image"
+                fg = c.input_dim
+                pad = max(0, cw - len(text))
+                seg = c.input_marker + "▌" + c.input_bg + " " + fg + text + " " * pad + RESET
+            else:
+                fg = c.input_fg
+                pad = max(0, cw - len(raw))
+                seg = c.input_marker + "▌" + c.input_bg + " " + fg + raw + " " * pad + RESET
+            inner_line = c.input_border + "│" + RESET + c.input_bg + seg + c.input_border + "│" + RESET
+            lines.append(inner_line)
+        hint = " Ctrl+V paste text/image · / commands · Enter send "
+        if len(hint) + 4 <= box_w:
+            bottom = c.border + "╰─" + c.dim + hint + c.border + "─" * max(0, box_w - 3 - len(hint)) + "╯" + RESET
+        else:
+            bottom = c.border + "╰" + "─" * max(0, box_w - 2) + "╯" + RESET
+        lines.append(bottom)
+
+        # Status bar: left status, right tokens / speeds / dollar cost
         status = self.status
         if self.busy:
             status = f"{spinner} {status} · Ctrl+C cancel"
-        status_line = c.bar_dim + " " + clip_plain(status, width - 2) + RESET
+        right = self.usage_metrics_text(False)
+        left_w = width - len(right) - 3
+        if left_w < 18:
+            right = self.usage_metrics_text(True)
+            left_w = width - len(right) - 3
+        if left_w < 8:
+            right = self.usage_metrics_text(True)
+            right = right[: max(0, width - 8)]
+            left_w = max(0, width - len(right) - 3)
+        left_s = clip_plain(status, max(0, left_w))
+        pad = max(0, width - 2 - len(left_s) - len(right))
+        status_line = c.bar + " " + left_s + " " * pad + c.accent + right + " " + RESET
         lines.append(status_line)
 
+        # Cursor in the input box
+        input_top_row = 2 + body_h + 2          # 1-based row of first inner input line
+        cursor_row = input_top_row + max(0, cur_line - view_start)
+        cursor_col = 4 + cur_col
         out = ["\x1b[H"]
         for i, line in enumerate(lines[:height]):
             out.append(f"\x1b[{i + 1};1H" + line + "\x1b[0m\x1b[K")
-        cursor_col = len(prompt) + (cursor - view_start) + 1
-        out.append(f"\x1b[{height - 1};{max(1, min(width, cursor_col))}H\x1b[?25h")
+        out.append(f"\x1b[{max(1, min(height - 1, cursor_row))};{max(1, min(width, cursor_col))}H\x1b[?25h")
         sys.stdout.write("".join(out))
         sys.stdout.flush()
         self.last_render = time.time()
+
 
     # ---- cleanup ----
     def shutdown(self):
