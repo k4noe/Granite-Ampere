@@ -98,6 +98,14 @@ Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) an
 - [x] Engine-side note: Basalt already provides native 131K–1M context, prefix/prompt cache, KV quantization/streaming and `--fit-max-tokens`; unlimited logical history belongs in the TUI memory layer, not by changing KV cache semantics. Verified live-metrics event flow via mock SSE (prefill 300/318 t/s, decode estimate, exact final usage), memory search/compaction, new input keys, render layout.
 - [x] Verified: py_compile, headless memory/FTS search + compaction, mock SSE live metrics (4 live events before final usage), render layout with Plan green + blue blinking cursor style + Markdown background.
 
+### Plan A follow-up 3 (2026-12-19, implemented)
+- [x] `/` command palette: bordered panel, brighter background, highlighted row, scroll indicator, ↑/↓ scroll, PgUp/PgDn page, Home/End
+- [x] Blinking blue block cursor uses a fixed-width cell grid (overlays cell, never inserts/removes a character; text does not shift)
+- [x] Plan badge yellow; input box left marker green
+- [x] Four access modes: Ask for approval, Approve for me, Run automatically, Full access; `/permissions`, `/settings`, `Ctrl+Tab`; shown in status bar; auto/full never prompt, approve only risky actions
+- [x] `Run_basalt.bat`: stops any stale Basalt server on port 8080 before starting the selected model; on TUI close kills server+engine (PID tree, port-owner/engine fallback, `GRANITE_BASALT_SERVER_PID` in TUI shutdown)
+- [x] Verified stale-Qwen4-on-8080 fake server → launcher choice 2 loads `Gemma 4`; closing TUI leaves port 8080 free and zero Gemma server/engine processes
+
 ### Phase A2 — Rust port (after toolchain/crates available)
 - [ ] Port TUI to Rust (Ratatui/Crossterm or selected OpenCode Rust UI crates) with same command/behavior
 - [ ] Build script integration (`cargo build --release`, copy `granite-basalt-tui.exe` to `bin/`)

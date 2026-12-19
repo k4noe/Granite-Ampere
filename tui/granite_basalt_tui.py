@@ -127,8 +127,19 @@ class Theme:
         self.input_fg = rgb_fg(contrast_fg(ib))
         self.input_dim = rgb_bg(ib) + rgb_fg(self.c["dim"])
         self.input_border = rgb_fg(self.c["primary"])
-        self.input_marker = rgb_bg(ib) + BOLD + rgb_fg(self.c["secondary"])
+        self.input_marker = rgb_bg(ib) + BOLD + rgb_fg(self.c["ok"])
         self.input_reset = RESET + rgb_fg(contrast_fg(ib))
+        # Command palette / dropdown surface: brighter than the transcript with a visible border.
+        mn = tuple(min(255, c + 24) for c in self.c["bg"])
+        self.menu_bg = rgb_bg(mn)
+        self.menu_fg = rgb_fg(contrast_fg(mn))
+        self.menu_dim = rgb_bg(mn) + rgb_fg(self.c["dim"])
+        self.menu_border = rgb_fg(self.c["primary"])
+        sel = tuple(int(0.42 * p + 0.58 * b + 14) for p, b in zip(self.c["primary"], self.c["bg"]))
+        sel = tuple(min(255, x) for x in sel)
+        self.menu_sel_bg = rgb_bg(sel)
+        self.menu_sel_fg = BOLD + rgb_fg(contrast_fg(sel))
+        self.menu_sel_dim = rgb_bg(sel) + rgb_fg(contrast_fg(sel))
         # Markdown/assistant content surface: slightly different from the transcript background.
         mb = tuple(min(255, c + 9) for c in self.c["bg"])
         mb = (mb[0], min(255, mb[1] + 4), min(255, mb[2] + 10))
@@ -204,7 +215,8 @@ AGENTS = [
 PERMISSION_MODES = [
     {"id": "ask", "name": "Ask for approval", "description": "Ask before using tools or the internet"},
     {"id": "approve", "name": "Approve for me", "description": "Only ask for actions that look risky (file edits and shell commands)"},
-    {"id": "auto", "name": "Run automatically", "description": "Never ask; runs outside the sandbox with full access to your computer"},
+    {"id": "auto", "name": "Run automatically", "description": "Never ask; tools run automatically inside the workspace"},
+    {"id": "full", "name": "Full access", "description": "Never ask; full access to your computer (no sandbox, any path or command)"},
 ]
 
 CONNECT_PRESETS = [
@@ -281,7 +293,7 @@ def load_config() -> dict:
         save_config(cfg)
     if not isinstance(cfg.get("providers"), list):
         cfg["providers"] = []
-    if cfg.get("permission_mode") not in ("ask", "approve", "auto"):
+    if cfg.get("permission_mode") not in ("ask", "approve", "auto", "full"):
         cfg["permission_mode"] = "approve"
     if cfg.get("agent") not in ("build", "plan", "ask"):
         cfg["agent"] = "build"
@@ -1115,7 +1127,7 @@ RISKY_TOOLS = {"write", "edit", "patch", "bash", "shell"}
 
 
 def needs_permission(mode: str, tool_name: str) -> bool:
-    if mode == "auto":
+    if mode in ("auto", "full"):
         return False
     if mode == "ask":
         return True
@@ -1849,6 +1861,8 @@ class KeyReader:
                                 base = "unknown"
                         if ctrl and base in ("left", "right"):
                             base = "ctrl_" + base
+                        if ctrl and code in (b"I", b"i", b"Z"):
+                            base = "ctrl_tab"
                         events.append(("key", base))
                     elif seq == b"\r":
                         events.append(("key", "shift_enter"))
@@ -1886,6 +1900,8 @@ class KeyReader:
         if ch == "\x1b":
             return ("key", "esc")
         if ch == "\t":
+            if ctrl:
+                return ("key", "ctrl_tab")
             if shift:
                 return ("key", "shift_tab")
             return ("char", "\t")
@@ -2475,13 +2491,20 @@ class App:
         self.status = f"Agent: {'Plan' if new_agent == 'plan' else 'Build'} (Shift+Tab to toggle)"
         self.dirty = True
 
-    def select_permission_mode(self, mode_id: str):
+    def cycle_permission_mode(self):
+        order = [m["id"] for m in PERMISSION_MODES]
+        cur = self.permission_mode if self.permission_mode in order else "approve"
+        nxt = order[(order.index(cur) + 1) % len(order)]
+        self.select_permission_mode(nxt, silent=True)
+
+    def select_permission_mode(self, mode_id: str, silent: bool = False):
         self.permission_mode = mode_id
         self.cfg["permission_mode"] = mode_id
         save_config(self.cfg)
         p = next((x for x in PERMISSION_MODES if x["id"] == mode_id), PERMISSION_MODES[1])
         self.status = f"Permission: {p['name']}"
-        self.add_info(f"Permission mode: {p['name']} — {p['description']}")
+        if not silent:
+            self.add_info(f"Permission mode: {p['name']} — {p['description']}")
         self.dirty = True
 
     def add_provider(self, name: str, base_url: str, api_key: str = "", input_price: float | None = None,
@@ -3034,6 +3057,8 @@ class App:
             self.dirty = True
         elif val == "shift_tab":
             self.toggle_plan_mode()
+        elif val == "ctrl_tab":
+            self.cycle_permission_mode()
         elif val == "backspace":
             if self.cursor > 0:
                 self.input = self.input[: self.cursor - 1] + self.input[self.cursor :]
@@ -3098,10 +3123,16 @@ class App:
             self.ac_index = 0
             self.dirty = True
         elif val == "home":
-            self.cursor = 0
+            if sugs:
+                self.ac_index = 0
+            else:
+                self.cursor = 0
             self.dirty = True
         elif val == "end":
-            self.cursor = len(self.input)
+            if sugs:
+                self.ac_index = len(sugs) - 1
+            else:
+                self.cursor = len(self.input)
             self.dirty = True
         elif val == "up":
             if sugs:
@@ -3118,10 +3149,16 @@ class App:
                 self.scroll = max(0, self.scroll - 3)
                 self.dirty = True
         elif val == "pgup":
-            self.scroll += 10
+            if sugs:
+                self.ac_index = max(0, min(self.ac_index, len(sugs) - 1) - 8)
+            else:
+                self.scroll += 10
             self.dirty = True
         elif val == "pgdn":
-            self.scroll = max(0, self.scroll - 10)
+            if sugs:
+                self.ac_index = min(len(sugs) - 1, max(0, self.ac_index) + 8)
+            else:
+                self.scroll = max(0, self.scroll - 10)
             self.dirty = True
         elif val == "esc":
             if self.busy and self.cancel_event:
@@ -3569,21 +3606,39 @@ class App:
     def build_suggestion_lines(self, width: int, max_rows: int, sugs: list[dict], idx: int) -> list[str]:
         c = self.theme
         idx = max(0, min(idx, len(sugs) - 1))
-        rows = max(1, min(len(sugs), max_rows - 1))
+        panel_h = max(3, min(max_rows, 11))
+        rows = max(1, min(len(sugs), panel_h - 2))
         start = max(0, min(idx - rows // 2, max(0, len(sugs) - rows)))
+        end = min(len(sugs), start + rows)
+        inner_w = width - 4
         out: list[str] = []
-        out.append(c.dim + "  Commands  ↑↓ move · Tab/Enter select · Esc clear  (/" + str(len(sugs)) + ")" + RESET)
-        for i in range(start, min(len(sugs), start + rows)):
+
+        title = f" Commands  {start + 1}-{end}/{len(sugs)}  (/ search · ↑↓ scroll · PgUp/PgDn page · Tab/Enter select · Esc clear) "
+        title_c = clip_plain(title, inner_w)
+        pad_n = max(0, inner_w - len(title_c))
+        out.append(c.menu_border + "╭─" + c.menu_bg + c.menu_sel_fg + title_c + c.menu_border + c.menu_bg
+                   + "─" * pad_n + c.menu_border + "╮" + RESET)
+        for i in range(start, end):
             cmd = sugs[i]
             selected = i == idx
             arg = (" " + cmd["args"]) if cmd.get("args") else ""
             name = f"/{cmd['name']}{arg}"
-            desc = cmd["desc"]
+            avail_desc = max(0, inner_w - 2 - len(name) - 2)
+            desc = clip_plain(cmd["desc"], avail_desc) if avail_desc > 2 else ""
+            content = ("❯ " if selected else "  ") + name + (("  " + desc) if desc else "")
+            content = clip_plain(content, inner_w)
+            pad = max(0, inner_w - len(content))
             if selected:
-                line = c.primary + BOLD + "  ❯ " + name + RESET + c.accent + "  " + clip_plain(desc, max(0, width - 10 - len(name))) + RESET
+                bg, fg = c.menu_sel_bg, c.menu_sel_fg
             else:
-                line = c.assistant + "    " + name + RESET + c.dim + "  " + clip_plain(desc, max(0, width - 10 - len(name))) + RESET
-            out.append(line)
+                bg, fg = c.menu_bg, c.menu_fg
+            out.append(c.menu_border + "│" + RESET + bg + fg + content + " " * pad + RESET
+                       + c.menu_border + "│" + RESET)
+        hint = " ↑↓ scroll · PgUp/PgDn page · Tab/Enter select · Esc clear "
+        hint_c = clip_plain(hint, inner_w)
+        pad_b = max(0, inner_w - len(hint_c))
+        out.append(c.menu_border + "╰─" + c.menu_bg + c.menu_dim + hint_c + c.menu_border + c.menu_bg
+                   + "─" * pad_b + c.menu_border + "╯" + RESET)
         return out[:max_rows]
 
     def render(self, width: int, height: int):
@@ -3630,9 +3685,9 @@ class App:
             if self.scroll > 0:
                 body[-1] = c.warn + f"  ↓ scrolled {self.scroll} lines (PgDn to return) " + RESET
             sugs = command_suggestions(self.input)
-            if sugs and body_h >= 2:
+            if sugs and body_h >= 4:
                 self.ac_index = max(0, min(self.ac_index, len(sugs) - 1))
-                drop = self.build_suggestion_lines(width, min(9, body_h), sugs, self.ac_index)
+                drop = self.build_suggestion_lines(width, min(11, body_h), sugs, self.ac_index)
                 body = body[: body_h - len(drop)] + drop
             lines.extend(body)
 
@@ -3656,27 +3711,22 @@ class App:
         for row in range(inner_h):
             li = view_start + row
             raw = wrapped[li] if li < len(wrapped) else ""
-            if not self.input and row == 0:
+            placeholder_row = (not self.input and row == 0)
+            if placeholder_row:
                 placeholder = "Type a message or / for commands · Shift+Enter newline · Ctrl+V paste image"
-                if show_cursor:
-                    rest = placeholder[: max(0, cw - 1)]
-                    content = (c.input_bg + c.cursor_bg + c.cursor_fg + " " + RESET + c.input_bg + c.input_dim
-                               + rest + " " * max(0, cw - 1 - len(rest)) + RESET)
-                else:
-                    content = plain_seg(placeholder, c.input_dim)
-            elif li == cur_line and show_cursor:
-                before = raw[:cur_col]
-                if cur_col < len(raw):
-                    cell = raw[cur_col]
-                    after = raw[cur_col + 1:]
-                else:
-                    cell = " "
-                    after = ""
-                pad = max(0, cw - len(before) - 1 - len(after))
-                content = (c.input_bg + c.input_fg + before + c.input_bg + c.cursor_bg + c.cursor_fg + cell + RESET
-                           + c.input_bg + c.input_fg + after + " " * pad + RESET)
+                cells = list(placeholder[:cw].ljust(cw))
             else:
-                content = plain_seg(raw, c.input_fg)
+                cells = list(raw[:cw].ljust(cw))
+            is_cursor_row = show_cursor and (placeholder_row or li == cur_line)
+            if is_cursor_row and 0 <= cur_col < cw:
+                before = "".join(cells[:cur_col])
+                cell = cells[cur_col]
+                after = "".join(cells[cur_col + 1:])
+                content = (c.input_bg + c.input_fg + before + c.input_bg + c.cursor_bg + c.cursor_fg + cell + RESET
+                           + c.input_bg + c.input_fg + after + RESET)
+            else:
+                fg = c.input_dim if placeholder_row else c.input_fg
+                content = c.input_bg + fg + "".join(cells) + RESET
             inner_line = (c.input_border + "│" + RESET + c.input_bg + c.input_marker + "▌" + RESET + c.input_bg
                           + " " + content + c.input_border + "│" + RESET)
             lines.append(inner_line)
@@ -3707,13 +3757,16 @@ class App:
             if rest.startswith("Ready"):
                 rest = rest[5:].strip(" ·")
             agent_label = "Plan" if self.agent == "plan" else "Build"
-            agent_style = (c.ok + BOLD) if self.agent == "plan" else (c.accent + BOLD)
-            prefix_plain = "Ready · " + agent_label
+            agent_style = (c.warn + BOLD) if self.agent == "plan" else (c.accent + BOLD)
+            perm_label = next((p["name"] for p in PERMISSION_MODES if p["id"] == self.permission_mode), self.permission_mode)
+            perm_style = c.secondary + BOLD
+            prefix_plain = "Ready · " + agent_label + " · " + perm_label
             rest_txt = (" · " + rest) if rest else ""
             allowed_rest = max(0, left_w - 1 - len(prefix_plain) - 3)
             if rest and len(rest_txt) - 3 > allowed_rest:
                 rest_txt = " · " + clip_plain(rest, allowed_rest)
-            left_styled = c.bar + " " + "Ready · " + agent_style + agent_label + c.bar + rest_txt
+            left_styled = (c.bar + " " + "Ready · " + agent_style + agent_label + c.bar + " · " + perm_style + perm_label
+                           + c.bar + rest_txt)
             left_len = 1 + len(prefix_plain) + len(rest_txt)
         pad = max(0, width - left_len - len(right) - 1)
         status_line = left_styled + " " * pad + c.accent + right + " " + RESET
@@ -3734,6 +3787,17 @@ class App:
             self.server_mgr.stop()
         except Exception:
             pass
+        # Launcher-managed local server/engine: kill the whole process tree as soon as the TUI closes.
+        env_pid = (os.environ.get("GRANITE_BASALT_SERVER_PID") or "").strip()
+        if env_pid.isdigit():
+            try:
+                if IS_WINDOWS:
+                    subprocess.run(["taskkill", "/PID", env_pid, "/T", "/F"], capture_output=True, timeout=15,
+                                   creationflags=CREATE_NO_WINDOW)
+                else:
+                    os.kill(int(env_pid), 15)
+            except Exception:
+                pass
         self.save_session()
 
 
