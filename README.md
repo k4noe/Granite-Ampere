@@ -1,5 +1,7 @@
 # Granite-Ampere
 
+Repository: `https://github.com/k4noe/Granite-Ampere`
+
 **Granite-Ampere** is a community fork of [Basalt](https://github.com/jesdga95/basalt) for NVIDIA Ampere (`sm_86`: RTX 30-series / RTX A-series) and Ada (`sm_89`: RTX 40-series) GPUs. It builds on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere), and keeps the local 3-tier design: **VRAM + system RAM + NVMe SSD**. The server speaks the OpenAI and Anthropic APIs and serves its own web console.
 
 This tree adds the Ampere prompt kernels and server fixes needed to run NVFP4, MXFP8, MXFP4 and dense FP8 packs on RTX 30-series cards, together with the original fork's independent `sm_86` build support. All 10 model families build under `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=all`.
