@@ -509,7 +509,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     const auto on_chunk = [this](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
         const float* R_rows = R_rows_in;
         std::vector<int32_t> nxt((size_t) T);
-        for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
+        for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) ids[(size_t) (p0 + t + 1)];
         // a layer split's rows sit on the last stage's card, maybe in its cache's elastic tail: VMM memory only that
         // card may read, and these cards have no peer access, so the drafter on CUDA0 gets them through pinned host
         // memory (the prompt path synchronised the stage's stream before this call).  The drafter reads only the rows

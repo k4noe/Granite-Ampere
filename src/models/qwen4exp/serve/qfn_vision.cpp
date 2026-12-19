@@ -255,7 +255,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     PfPart& p = pf_parts[0];
     for (const PfPart& q : pf_parts)
         if (!q.lent.empty()) { e = "a prompt's loan is still out"; return false; }
-    const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
+    const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes((int) tokens));
     // The room: the main card's cache tail down to the first slot whose expert has no RAM copy to refill it from.  A
     // layer split keeps only its own layers in this cache (the others' host_res values are another cache's slot
     // numbers), so the floor is read over this card's rows alone.
