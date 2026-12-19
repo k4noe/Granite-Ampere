@@ -106,6 +106,16 @@ Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) an
 - [x] `Run_basalt.bat`: stops any stale Basalt server on port 8080 before starting the selected model; on TUI close kills server+engine (PID tree, port-owner/engine fallback, `GRANITE_BASALT_SERVER_PID` in TUI shutdown)
 - [x] Verified stale-Qwen4-on-8080 fake server → launcher choice 2 loads `Gemma 4`; closing TUI leaves port 8080 free and zero Gemma server/engine processes
 
+### Plan A follow-up 4 (2026-12-19, implemented)
+- [x] Every launch starts a clean window: legacy `sessions/last.json` removed, `restore_last_session`/`save_session` are no-ops; transcript, input, history and stats start empty
+- [x] Memory is session-scoped: `MemoryStore` uses SQLite `:memory:` per tab; closing a tab/UI closes the connection and discards all memory; nothing written to `memory.db`
+- [x] Top tab bar (`1 Session ... | + New tab`); clicking `+` or `Ctrl+T` opens a fresh clean tab with its own transcript/input/history/memory/endpoint; clicking tabs switches sessions (deferred while generating)
+- [x] Input rendering: only the blue cursor blinks; placeholder (`Type a message or / for commands`) and typed text stay static; `Shift+Enter newline` hint removed from placeholder and bottom hint
+- [x] Header shows `Granite-Basalt · Ready` (or `Busy`); status bar starts with `Build`/`Plan` (Plan yellow) + access mode
+- [x] Inline orange paste chips: long/multi-line clipboard text -> `N lines` chip (click opens full text in scrollable modal); images -> `image_<number>` chip inline at cursor (click opens default OS image viewer); short single-line text pastes inline; `/image` and `/image clear` use chips
+- [x] Mouse reporting (SGR + X10) with Windows VT input: left-click tabs/`+`/chips/input cells (click-to-place cursor across wrapped and multi-line text), wheel scroll, right-click context menu (Paste/Clear input/Copy last answer/Close; chip: Open/View, Remove, Close) - right-click never auto-pastes
+- [x] Verified with headless TUI tests: fresh launch ignores/clears last.json, in-memory memory closed on shutdown, placeholder/typed lines identical across blink phases, chip creation/render/click/view/expand/submit, cursor click mapping (single/wrapped lines), right-click menu + Paste action, tab plus/switch/clean state, VT mouse/key parsing; TUI subprocess startup renders tab bar and enables mouse mode
+
 ### Phase A2 — Rust port (after toolchain/crates available)
 - [ ] Port TUI to Rust (Ratatui/Crossterm or selected OpenCode Rust UI crates) with same command/behavior
 - [ ] Build script integration (`cargo build --release`, copy `granite-basalt-tui.exe` to `bin/`)

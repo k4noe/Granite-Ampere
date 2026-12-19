@@ -152,6 +152,11 @@ class Theme:
         # Blinking thick blue block cursor drawn inside the input box.
         self.cursor_bg = rgb_bg((46, 132, 235))
         self.cursor_fg = BOLD + rgb_fg((255, 255, 255))
+        # Inline paste chips (long clipboard text / pasted images): orange box with dark text.
+        self.paste_bg = rgb_bg((236, 140, 48))
+        self.paste_fg = BOLD + rgb_fg((30, 18, 8))
+        self.paste_sel_bg = rgb_bg((255, 176, 92))
+        self.paste_sel_fg = BOLD + rgb_fg((26, 14, 6))
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +202,7 @@ def default_config() -> dict:
         "permission_mode": "approve",
         "agent": "build",
         "pricing": {},
-        # Infinite context (host-side active context + persistent memory)
+        # Infinite context (host-side active context + session-scoped in-memory store)
         "max_active_tokens": 24000,
         "preserve_recent_messages": 10,
         "memory_inject": True,
@@ -245,10 +250,10 @@ COMMANDS = [
     {"name": "skill", "aliases": [], "args": "<name>", "desc": "Load and show a skill's instructions"},
     {"name": "copy", "aliases": [], "args": "", "desc": "Copy the last final answer as raw Markdown"},
     {"name": "copy-fence", "aliases": [], "args": "", "desc": "Copy the last final answer inside a fenced code block"},
-    {"name": "new", "aliases": [], "args": "", "desc": "Start a new session"},
+    {"name": "new", "aliases": [], "args": "", "desc": "Start a new conversation in this tab"},
     {"name": "clear", "aliases": [], "args": "", "desc": "Clear the conversation and screen"},
-    {"name": "compact", "aliases": [], "args": "", "desc": "Compact the conversation context (keep recent turns; originals stay in memory DB)"},
-    {"name": "memory", "aliases": ["memories"], "args": "[query]", "desc": "Inspect or search persistent long-term memory (SQLite/FTS5)"},
+    {"name": "compact", "aliases": [], "args": "", "desc": "Compact the conversation context (keep recent turns; originals stay in session memory)"},
+    {"name": "memory", "aliases": ["memories"], "args": "[query]", "desc": "Inspect or search session memory (SQLite/FTS5, cleared on close)"},
     {"name": "context", "aliases": [], "args": "", "desc": "Inspect active context usage, memory DB and compaction status"},
     {"name": "init", "aliases": [], "args": "", "desc": "Ask the agent to create an AGENTS.md guide for this project"},
     {"name": "review", "aliases": [], "args": "[commit|branch|pr]", "desc": "Ask the agent to review current git changes"},
@@ -433,6 +438,60 @@ def wrap_input_with_cursor(text: str, width: int, cursor: int) -> tuple[list[str
     return lines, cur_line, cur_col
 
 
+def layout_input(text: str, width: int, cursor: int, tok_width=None) -> tuple[list[dict], int, int]:
+    """Lay out the prompt in fixed-width cells.
+
+    Inline paste chips are single characters in `text` whose display width is
+    returned by `tok_width(ch)` (> 1).  Each row records its entries
+    (char index, char, x column, cell width), so a mouse click at (row, col) can
+    be mapped back to the exact character index in `text`.
+    """
+    width = max(4, width)
+    cursor = max(0, min(cursor, len(text)))
+    rows: list[dict] = [{"entries": [], "newline_idx": None, "start_idx": 0}]
+    line = 0
+    col = 0
+    pos: dict[int, tuple[int, int, int]] = {}
+    for idx, ch in enumerate(text):
+        if ch == "\n":
+            rows[line]["newline_idx"] = idx
+            pos[idx] = (line, col, 0)
+            line += 1
+            rows.append({"entries": [], "newline_idx": None, "start_idx": idx + 1})
+            col = 0
+            continue
+        w = int(tok_width(ch)) if tok_width is not None else 1
+        w = max(1, w)
+        if col + w > width and col > 0:
+            line += 1
+            rows.append({"entries": [], "newline_idx": None, "start_idx": idx})
+            col = 0
+        rows[line]["entries"].append((idx, ch, col, w))
+        pos[idx] = (line, col, w)
+        col += w
+    if cursor >= len(text):
+        if col >= width:
+            line += 1
+            rows.append({"entries": [], "newline_idx": None, "start_idx": len(text)})
+            col = 0
+        cur_line, cur_col = line, col
+    else:
+        cur_line, cur_col, _ = pos.get(cursor, (line, col, 1))
+        cur_line = max(0, min(cur_line, len(rows) - 1))
+        cur_col = max(0, min(cur_col, width - 1))
+    return rows, cur_line, cur_col
+
+
+def row_end_index(row: dict) -> int:
+    """Character index where the cursor lands when clicking past the end of a row."""
+    if row.get("newline_idx") is not None:
+        return int(row["newline_idx"])
+    entries = row.get("entries") or []
+    if entries:
+        return int(entries[-1][0]) + 1
+    return int(row.get("start_idx", 0))
+
+
 # ---------------------------------------------------------------------------
 # Transcript items
 # ---------------------------------------------------------------------------
@@ -504,19 +563,20 @@ def discover_skills(cwd: Path) -> list[Skill]:
 
 
 # ---------------------------------------------------------------------------
-# Persistent memory (host-side infinite context): SQLite + FTS5, stdlib only
+# Session-scoped memory (host-side infinite context): in-memory SQLite + FTS5, stdlib only
 # ---------------------------------------------------------------------------
 class MemoryStore:
     """Stores original messages and compaction summaries forever; retrieval uses FTS5
     (fallback LIKE).  KV cache / model attention stays the inference engine's job."""
 
-    def __init__(self, path: Path | None = None):
-        self.path = path or (config_dir() / "memory.db")
+    def __init__(self, path: Path | str | None = None):
+        # Session-only memory: each TUI window/tab gets its own in-memory SQLite database, and closing it
+        # (or the whole UI) discards all memory.  Nothing is restored from a previous launch.
+        self.path = ":memory:"
         self.lock = threading.Lock()
         self.fts = False
         try:
-            self.conn = sqlite3.connect(str(self.path), timeout=5.0, check_same_thread=False)
-            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn = sqlite3.connect(":memory:", timeout=5.0, check_same_thread=False)
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.execute(
                 "CREATE TABLE IF NOT EXISTS memories ("
@@ -605,14 +665,14 @@ class MemoryStore:
 
     def stats(self) -> dict:
         if self.conn is None:
-            return {"count": 0, "conversations": 0, "fts": False, "path": str(self.path)}
+            return {"count": 0, "conversations": 0, "fts": False, "path": "session memory (in-memory; cleared on close)"}
         try:
             with self.lock:
                 count = self.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
                 convs = self.conn.execute("SELECT COUNT(DISTINCT conversation) FROM memories").fetchone()[0]
-            return {"count": int(count), "conversations": int(convs), "fts": self.fts, "path": str(self.path)}
+            return {"count": int(count), "conversations": int(convs), "fts": self.fts, "path": "session memory (in-memory; cleared on close)"}
         except Exception:
-            return {"count": 0, "conversations": 0, "fts": self.fts, "path": str(self.path)}
+            return {"count": 0, "conversations": 0, "fts": self.fts, "path": "session memory (in-memory; cleared on close)"}
 
     def format_context_block(self, hits: list[dict]) -> str:
         if not hits:
@@ -1767,8 +1827,117 @@ def enable_windows_ansi():
             mode = ctypes.c_uint32()
             if k32.GetConsoleMode(h, ctypes.byref(mode)):
                 k32.SetConsoleMode(h, mode.value | 0x0004)
+        # Input handle: enable VT input (so mouse/arrow keys arrive as VT sequences) and turn off
+        # QuickEdit so selecting with the mouse does not freeze the TUI or paste on right-click.
+        h = k32.GetStdHandle(-10)
+        mode = ctypes.c_uint32()
+        if k32.GetConsoleMode(h, ctypes.byref(mode)):
+            new_mode = (mode.value | 0x0200 | 0x0080) & ~0x0040
+            k32.SetConsoleMode(h, new_mode)
     except Exception:
         pass
+
+
+def parse_vt_sequence(seq: str):
+    """Parse a VT sequence (without the leading ESC) into a (kind, value) event, or None."""
+    if not seq:
+        return None
+    if seq.startswith("[<") and seq[-1:] in ("M", "m"):
+        try:
+            b_s, x_s, y_s = seq[2:-1].split(";")
+            code = int(b_s)
+            x, y = int(x_s), int(y_s)
+        except Exception:
+            return None
+        if code & 32:  # mouse motion, not a click
+            return None
+        if code & 64:
+            name = "wheel_up" if (code & 3) == 0 else ("wheel_down" if (code & 3) == 1 else "other")
+            return ("mouse", (name, x, y, True))
+        base = code & 3
+        name = {0: "left", 1: "middle", 2: "right"}.get(base, "other")
+        return ("mouse", (name, x, y, seq[-1] == "M"))
+    if seq.startswith("[M") and len(seq) >= 6:
+        # X10 mouse encoding: ESC [ M Cb Cx Cy
+        try:
+            code = ord(seq[2]) - 32
+            x = ord(seq[3]) - 32
+            y = ord(seq[4]) - 32
+        except Exception:
+            return None
+        if code & 64:
+            return ("mouse", ("wheel_up" if (code & 3) == 0 else "wheel_down", x, y, True))
+        name = {0: "left", 1: "middle", 2: "right"}.get(code & 3, "other")
+        return ("mouse", (name, x, y, True))
+    body = seq[1:] if seq[:1] in ("[", "O") else seq
+    final = body[-1:] if body else ""
+    params = body[:-1]
+    plist = params.split(";") if params else []
+    # Tab / modified tab
+    if final == "Z" and not params.startswith("27"):
+        return ("key", "shift_tab")
+    if final in ("I", "i") and params and "5" in plist:
+        return ("key", "ctrl_tab")
+    # Arrow / home / end keys (CSI or SS3)
+    simple = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}
+    if final in simple:
+        base = simple[final]
+        ctrl = "5" in plist or "5" in params
+        if ctrl and base in ("left", "right"):
+            base = "ctrl_" + base
+        return ("key", base)
+    if final == "~":
+        try:
+            num = int(plist[0]) if plist and plist[0] else 0
+        except Exception:
+            num = 0
+        ctrl = any(p == "5" for p in plist[1:])
+        if num == 200 or num == 201:  # bracketed paste markers: ignore
+            return None
+        if num in (1, 7):
+            return ("key", "home")
+        if num in (4, 8):
+            return ("key", "end")
+        if num == 3:
+            return ("key", "ctrl_delete" if ctrl else "delete")
+        if num == 5:
+            return ("key", "pgup")
+        if num == 6:
+            return ("key", "pgdn")
+        if num in (9, 27):
+            return ("key", "shift_tab" if "2" in plist[1:] else "tab")
+    if final == "u" and plist:
+        try:
+            code = int(plist[0])
+        except Exception:
+            code = 0
+        mods = plist[1] if len(plist) > 1 else ""
+        if code == 9:
+            if "5" in mods:
+                return ("key", "ctrl_tab")
+            if "2" in mods:
+                return ("key", "shift_tab")
+            return ("char", "\t")
+    return None
+
+
+def open_image_viewer(path: str | None) -> bool:
+    """Open an image in the operating system's default image viewer."""
+    if not path:
+        return False
+    p = Path(path)
+    if not p.is_file():
+        return False
+    try:
+        if IS_WINDOWS:
+            os.startfile(str(p))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
 
 
 class KeyReader:
@@ -1809,9 +1978,19 @@ class KeyReader:
             pass
         return mods
 
-    def poll(self) -> list[tuple[str, str]]:
-        """Return available key events; each is (kind, value)."""
-        events: list[tuple[str, str]] = []
+    @staticmethod
+    def _csi_complete(s: str) -> bool:
+        if not s:
+            return False
+        if s.startswith("[M"):
+            return len(s) >= 6
+        if s.startswith("[<"):
+            return len(s) > 3 and s[-1] in ("M", "m")
+        return s[-1].isalpha() or s[-1] == "~"
+
+    def poll(self):
+        """Return available key/mouse events; each is (kind, value)."""
+        events: list = []
         if self.is_windows:
             import msvcrt
             while msvcrt.kbhit():
@@ -1829,6 +2008,27 @@ class KeyReader:
                     elif mods["ctrl"] and base == "delete":
                         base = "ctrl_delete"
                     events.append(("key", base))
+                elif ch == "\x1b":
+                    seq = ""
+                    deadline = time.time() + 0.035
+                    while True:
+                        if msvcrt.kbhit():
+                            seq += msvcrt.getwch()
+                            if self._csi_complete(seq):
+                                break
+                            deadline = time.time() + 0.012
+                        elif time.time() > deadline:
+                            break
+                        else:
+                            time.sleep(0.002)
+                    if not seq:
+                        events.append(("key", "esc"))
+                    else:
+                        ev = parse_vt_sequence(seq)
+                        if ev:
+                            events.append(ev)
+                        elif seq in ("\r", "\n"):
+                            events.append(("key", "shift_enter"))
                 else:
                     events.append(self._map_char(ch, mods))
             return events
@@ -1843,36 +2043,33 @@ class KeyReader:
                     break
                 if b == b"\x1b":
                     seq = b""
-                    while sel.select([self.posix_fd], [], [], 0.01)[0] and len(seq) < 8:
-                        seq += os.read(self.posix_fd, 1)
-                    if seq.startswith(b"[") or seq.startswith(b"O"):
-                        code = seq[-1:]
-                        ctrl = b";5" in seq
-                        base = {b"A": "up", b"B": "down", b"C": "right", b"D": "left",
-                                b"H": "home", b"F": "end", b"Z": "shift_tab"}.get(code)
-                        if base is None:
-                            if seq.startswith(b"[5") or seq == b"[5~":
-                                base = "pgup"
-                            elif seq.startswith(b"[6") or seq == b"[6~":
-                                base = "pgdn"
-                            elif seq.startswith(b"[3") or seq == b"[3~":
-                                base = "delete"
-                            else:
-                                base = "unknown"
-                        if ctrl and base in ("left", "right"):
-                            base = "ctrl_" + base
-                        if ctrl and code in (b"I", b"i", b"Z"):
-                            base = "ctrl_tab"
-                        events.append(("key", base))
-                    elif seq == b"\r":
-                        events.append(("key", "shift_enter"))
-                    else:
+                    while True:
+                        wait = 0.03 if not seq else 0.012
+                        if not sel.select([self.posix_fd], [], [], wait)[0]:
+                            break
+                        nb = os.read(self.posix_fd, 1)
+                        if not nb:
+                            break
+                        seq += nb
+                        if self._csi_complete(seq.decode("ascii", "ignore")):
+                            break
+                    s = seq.decode("ascii", "ignore")
+                    if not s:
                         events.append(("key", "esc"))
+                    else:
+                        ev = parse_vt_sequence(s)
+                        if ev:
+                            events.append(ev)
+                        elif s in ("\r", "\n"):
+                            events.append(("key", "shift_enter"))
                 else:
-                    try:
-                        ch = b.decode("utf-8")
-                    except Exception:
-                        continue
+                    data = b
+                    if b[0] >= 0xC0:
+                        need = 1 if b[0] < 0xE0 else (2 if b[0] < 0xF0 else 3)
+                        for _ in range(need):
+                            if sel.select([self.posix_fd], [], [], 0.01)[0]:
+                                data += os.read(self.posix_fd, 1)
+                    ch = data.decode("utf-8", "replace")
                     events.append(self._map_char(ch, {}))
         except Exception:
             pass
@@ -1897,6 +2094,8 @@ class KeyReader:
             return ("key", "ctrl_v")
         if ch == "\x11":
             return ("key", "ctrl_q")
+        if ch == "\x14":
+            return ("key", "ctrl_t")
         if ch == "\x1b":
             return ("key", "esc")
         if ch == "\t":
@@ -1919,8 +2118,22 @@ class KeyReader:
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
+# Per-tab state.  A tab is a complete, isolated UI session: transcript, history,
+# input, attachments, stats and its own in-memory MemoryStore.  Closing the TUI
+# (or the tab's window) discards all of it.
+TAB_FIELDS = [
+    "items", "history", "input", "cursor", "scroll", "status", "modal",
+    "attachments", "next_token_id", "image_counter",
+    "last_final_raw", "conversation_id",
+    "total_prompt_tokens", "total_completion_tokens", "last_prefill_tps", "last_decode_tps",
+    "total_cost_usd", "ac_index", "live_completion_est", "last_retrieved_count", "memory",
+    "model", "base_url", "api_key", "provider_name", "cwd", "skills",
+    "permission_mode", "agent", "gen", "busy", "worker_busy_gen", "stream_item", "cancel_event",
+]
+
+
 class App:
-    def __init__(self, args):
+    def __init__(self, args, fresh_tab: bool = False):
         self.args = args
         self.cfg = load_config()
         self.theme = Theme(args.theme if getattr(args, "theme", None) else self.cfg.get("theme"))
@@ -1947,7 +2160,17 @@ class App:
         self.model_entries: list[dict] = []
         self.model_notes: list[str] = []
         self.model_refresh_gen = 0
-        self.pending_images: list[dict] = []
+        # Inline paste chips: token char (private-use chr(0xE000+n)) -> attachment dict.
+        self.attachments: dict[str, dict] = {}
+        self.next_token_id = 0
+        self.image_counter = 0
+        self.popup: dict | None = None
+        self.input_hit: dict | None = None
+        self.chip_hits: list[dict] = []
+        self.tab_hits: list[dict] = []
+        self.plus_hit: dict | None = None
+        self.tabs: list[dict] = []
+        self.active_tab = 0
         self.last_final_raw: str = ""
         self.ui_queue: queue.Queue = queue.Queue()
         self.server_mgr = ServerManager()
@@ -2006,7 +2229,15 @@ class App:
                 else:
                     self.provider_name = netloc
                 self.status = f"Model: {self.model} · {self.provider_name} · /models · /help"
-        self.restore_last_session()
+        # Sessions are never restored: every launch/window starts clean.  Remove the legacy
+        # last-session file so old transcripts cannot resurface.
+        try:
+            (sessions_dir() / "last.json").unlink(missing_ok=True)
+        except Exception:
+            pass
+        if fresh_tab:
+            self.status = "New tab"
+            return
         self.add_info(f"{APP_NAME} {APP_VERSION} · workspace: {self.cwd} · theme: {self.theme.name}")
         if getattr(args, "model_path", None):
             self.launch_model_path(args.model_path)
@@ -2033,69 +2264,14 @@ class App:
     def refresh_models(self):
         self.restart_models_refresh()
 
-    # ---- session ----
-    def session_path(self) -> Path:
-        return sessions_dir() / "last.json"
-
+    # ---- session (never restored from disk; memory is per-tab and dies on close) ----
     def save_session(self):
-        try:
-            tmp = self.session_path().with_suffix(".tmp")
-            data = {
-                "history": self.history,
-                "conversation_id": self.conversation_id,
-                "stats": {
-                    "prompt_tokens": self.total_prompt_tokens,
-                    "completion_tokens": self.total_completion_tokens,
-                    "last_prefill_tps": self.last_prefill_tps,
-                    "last_decode_tps": self.last_decode_tps,
-                    "cost_usd": self.total_cost_usd,
-                },
-            }
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, self.session_path())
-        except Exception:
-            pass
+        """Intentionally a no-op: transcripts/memory are not persisted between launches."""
+        return
 
     def restore_last_session(self):
-        if getattr(self.args, "fresh", False):
-            return
-        try:
-            p = self.session_path()
-            if not p.exists():
-                return
-            data = json.loads(p.read_text(encoding="utf-8"))
-            hist = data.get("history")
-            if not isinstance(hist, list) or not hist:
-                return
-            self.history = hist
-            if data.get("conversation_id"):
-                self.conversation_id = str(data["conversation_id"])
-            stats = data.get("stats") or {}
-            if isinstance(stats, dict):
-                self.total_prompt_tokens = int(stats.get("prompt_tokens") or 0)
-                self.total_completion_tokens = int(stats.get("completion_tokens") or 0)
-                self.last_prefill_tps = stats.get("last_prefill_tps")
-                self.last_decode_tps = stats.get("last_decode_tps")
-                self.total_cost_usd = float(stats.get("cost_usd") or 0.0)
-            self.add_info("Restored previous session (use /new to start fresh).")
-            for m in hist:
-                role = m.get("role")
-                if role == "user":
-                    c = m.get("content")
-                    if isinstance(c, list):
-                        txt = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
-                        imgs = sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
-                        if imgs:
-                            txt += f"  [{imgs} image(s)]"
-                    else:
-                        txt = str(c or "")
-                    self.items.append(Item(kind="user", content=txt))
-                elif role == "assistant" and m.get("content"):
-                    self.items.append(Item(kind="assistant", content=str(m["content"]), final=True))
-            if hist and hist[-1].get("role") == "assistant":
-                self.last_final_raw = str(hist[-1].get("content") or "")
-        except Exception:
-            pass
+        """Intentionally a no-op: every launch / new tab starts from a clean window."""
+        return
 
     def new_session(self):
         if self.busy:
@@ -2103,6 +2279,13 @@ class App:
             return
         self.history = []
         self.items = []
+        self.input = ""
+        self.cursor = 0
+        self.attachments = {}
+        self.next_token_id = 0
+        self.image_counter = 0
+        self.popup = None
+        self.modal = None
         self.last_final_raw = ""
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
@@ -2112,8 +2295,87 @@ class App:
         self.ac_index = 0
         self.live_completion_est = 0
         self.conversation_id = uuid.uuid4().hex[:12]
-        self.save_session()
         self.add_info("New conversation. /models to choose a model.")
+        self.dirty = True
+
+    # ---- tabs: each tab is a fresh, isolated UI session ----
+    @staticmethod
+    def _snapshot_of(app) -> dict:
+        return {f: getattr(app, f) for f in TAB_FIELDS}
+
+    def _load_tab_state(self, state: dict):
+        for f in TAB_FIELDS:
+            if f in state:
+                setattr(self, f, state[f])
+
+    def tab_title_for(self, items: list[Item], idx: int) -> str:
+        for it in items:
+            if it.kind == "user":
+                first = str(it.content).replace("\n", " ").strip()
+                if first:
+                    return clip_plain(first[:22], 22) if len(first) > 22 else first
+                break
+        return f"Session {idx + 1}"
+
+    def open_new_tab(self):
+        if self.busy:
+            self.status = "Cancel generation (Ctrl+C) before opening a new tab"
+            self.dirty = True
+            return
+        if not self.tabs:
+            self.tabs = [self._snapshot_of(self)]
+            self.active_tab = 0
+        else:
+            self.tabs[self.active_tab] = self._snapshot_of(self)
+        args2 = argparse.Namespace(**vars(self.args))
+        args2.fresh = True
+        args2.base_url = None
+        args2.model = None
+        args2.model_path = None
+        args2.api_key = ""
+        fresh = App(args2, fresh_tab=True)
+        # Shared application services/configuration; per-tab state lives in TAB_FIELDS.
+        for name in ("cfg", "theme", "engine", "server_mgr", "ui_queue", "model_entries", "model_notes",
+                     "model_refresh_gen", "running", "dirty", "spinner_i", "server_launch_gen", "last_ctrl_c",
+                     "args"):
+            setattr(fresh, name, getattr(self, name))
+        fresh.base_url = self.base_url
+        fresh.api_key = self.api_key
+        fresh.model = self.model
+        fresh.provider_name = self.provider_name
+        fresh.cwd = self.cwd
+        fresh.skills = list(self.skills)
+        fresh.permission_mode = self.permission_mode
+        fresh.agent = self.agent
+        fresh.status = (f"{self.model} \u00b7 /models \u00b7 /help" if self.model
+                        else "New tab \u00b7 /models to choose a model")
+        self.tabs.append(self._snapshot_of(fresh))
+        self.active_tab = len(self.tabs) - 1
+        self._load_tab_state(self.tabs[self.active_tab])
+        self.popup = None
+        self.input_hit = None
+        self.chip_hits = []
+        self.cursor_blink_on = True
+        self.last_blink = time.time()
+        self.dirty = True
+
+    def switch_tab(self, idx: int):
+        if idx == self.active_tab:
+            return
+        if self.busy:
+            self.status = "Cancel generation (Ctrl+C) before switching tabs"
+            self.dirty = True
+            return
+        if not self.tabs or idx < 0 or idx >= len(self.tabs):
+            return
+        self.tabs[self.active_tab] = self._snapshot_of(self)
+        self.active_tab = idx
+        self._load_tab_state(self.tabs[idx])
+        self.popup = None
+        self.input_hit = None
+        self.chip_hits = []
+        self.cursor_blink_on = True
+        self.last_blink = time.time()
         self.dirty = True
 
     # ---- model selection ----
@@ -2199,13 +2461,20 @@ class App:
 
     # ---- input actions ----
     def submit_input(self):
-        text = self.input.strip()
-        if not text:
+        raw = self.input
+        stripped = raw.strip()
+        if not stripped:
             return
-        self.input = ""
-        self.cursor = 0
-        if text.startswith("/"):
-            self.handle_command(text)
+        if stripped.startswith("/") and not any(ch in self.attachments for ch in stripped):
+            self.input = ""
+            self.cursor = 0
+            self.ac_index = 0
+            self.popup = None
+            self.handle_command(stripped)
+            return
+        text, images = self.expand_tokens(raw)
+        text = text.strip()
+        if not text and not images:
             return
         if not self.base_url or not self.model:
             self.add_info("No model selected. Use /models to choose a local .basalt model or an online provider.")
@@ -2217,19 +2486,23 @@ class App:
         self.auto_compact_if_needed()
         self.live_completion_est = 0
         self.memory.add(self.conversation_id, "user", text)
-        has_images = bool(self.pending_images)
-        display = text + (f"  [{len(self.pending_images)} image(s)]" if has_images else "")
-        self.items.append(Item(kind="user", content=display))
-        if has_images:
+        self.input = ""
+        self.cursor = 0
+        self.ac_index = 0
+        self.attachments = {}
+        self.next_token_id = 0
+        self.image_counter = 0
+        self.popup = None
+        self.scroll = 0
+        self.items.append(Item(kind="user", content=text))
+        if images:
             parts = [{"type": "text", "text": text}]
-            for img in self.pending_images:
+            for img in images:
                 parts.append({"type": "image_url", "image_url": {"url": img["data_uri"]}})
             user_msg = {"role": "user", "content": parts}
         else:
             user_msg = {"role": "user", "content": text}
         self.history.append(user_msg)
-        self.pending_images = []
-        self.scroll = 0
         self.start_agent()
 
     def start_agent(self):
@@ -2344,7 +2617,7 @@ class App:
             keep = self.history[-2:]
         dropped = self.history[: len(self.history) - len(keep)]
         removed = len(dropped)
-        # Preserve the dropped turns in persistent memory as a compaction summary and keep originals in DB.
+        # Preserve the dropped turns in session memory as a compaction summary and keep originals in the in-memory DB.
         pieces = []
         for m in dropped:
             c = m.get("content")
@@ -2358,7 +2631,7 @@ class App:
             self.memory.add(self.conversation_id, "summary", summary[:12000])
         self.history = keep
         self.save_session()
-        msg = f"Compacted conversation context: kept the latest {len(keep)} messages (removed {removed}); originals remain in memory.db."
+        msg = f"Compacted conversation context: kept the latest {len(keep)} messages (removed {removed}); originals remain in this tab's session memory."
         if auto:
             self.status = "Context auto-compacted · originals saved to memory"
         else:
@@ -2388,8 +2661,8 @@ class App:
                 lines.append(f"  {i}. [{h['role']} · {when}] {snippet}")
             self.add_info("\n".join(lines))
         else:
-            lines = [f"Persistent memory: {st['count']} entries from {st['conversations']} conversation(s)",
-                     f"Database: {st['path']} (FTS5: {'on' if st['fts'] else 'fallback LIKE'})"]
+            lines = [f"Session memory: {st['count']} entries from {st['conversations']} conversation(s)",
+                     f"Storage: {st['path']} (FTS5: {'on' if st['fts'] else 'fallback LIKE'})"]
             latest = self.memory.latest(8)
             if latest:
                 lines.append("Latest entries:")
@@ -2409,7 +2682,7 @@ class App:
             f"Active context : {active:,} / {budget:,} estimated tokens ({len(self.history)} messages)",
             f"Working dir    : {self.cwd}",
             f"Model / agent  : {self.model or '(none)'} · {agent['name']} · permission {self.permission_mode}",
-            f"Persistent DB  : {st['count']:,} entries, {st['conversations']} conversation(s), FTS5={'on' if st['fts'] else 'off'}",
+            f"Session memory : {st['count']:,} entries, {st['conversations']} conversation(s), FTS5={'on' if st['fts'] else 'off'} (cleared on close)",
             f"Memory inject  : {'on' if self.cfg.get('memory_inject', True) else 'off'} · last retrieval: {self.last_retrieved_count} entries",
             f"Auto compact   : {'on' if self.cfg.get('auto_compact', True) else 'off'} at {budget:,} tokens, keep last {self.cfg.get('preserve_recent_messages', 10)} messages",
             f"Estimated cost : ${self.total_cost_usd:.4f} ({'local/free' if is_local_base(self.base_url) else f'~${pin:g}/${pout:g} per Mtok'})",
@@ -2576,6 +2849,8 @@ class App:
             lines.append("")
             lines.append("Keys: Enter send · / opens command search · ↑/↓ pick in lists · PgUp/PgDn scroll · "
                          "Ctrl+V paste text/image · Ctrl+Y copy final answer · Ctrl+C cancel/quit")
+            lines.append("Mouse: click tabs or + (Ctrl+T) for a fresh tab · click a chip to view pasted text/image · "
+                         "click in the input box to move the cursor · right-click opens a context menu (no auto-paste)")
             self.add_info("\n".join(lines))
         elif canon == "models":
             self.open_models_modal()
@@ -2710,15 +2985,124 @@ class App:
         self.add_info(f"Theme changed to {match}")
         self.dirty = True
 
+    # ---- inline paste chips (long text / images) ----
+    def new_attachment_token(self, att: dict) -> str:
+        token = chr(0xE000 + self.next_token_id)
+        self.next_token_id += 1
+        att["token"] = token
+        self.attachments[token] = att
+        return token
+
+    def token_label(self, ch: str) -> str | None:
+        att = self.attachments.get(ch)
+        return str(att.get("label", "")) if att else None
+
+    def token_width(self, ch: str) -> int:
+        att = self.attachments.get(ch)
+        if not att:
+            return 1
+        return len(str(att.get("label", ""))) + 2  # one space padding on each side
+
+    def image_attachments(self) -> list[dict]:
+        out = []
+        for ch in self.input:
+            att = self.attachments.get(ch)
+            if att and att.get("kind") == "image":
+                out.append(att)
+        return out
+
+    def insert_at_cursor(self, text: str):
+        self.input = self.input[: self.cursor] + text + self.input[self.cursor:]
+        self.cursor += len(text)
+        self.ac_index = 0
+        self.cursor_blink_on = True
+        self.last_blink = time.time()
+        self.dirty = True
+
+    def prune_attachments(self):
+        if self.attachments:
+            present = set(self.input)
+            self.attachments = {k: v for k, v in self.attachments.items() if k in present}
+
+    def expand_tokens(self, raw: str) -> tuple[str, list[dict]]:
+        out: list[str] = []
+        images: list[dict] = []
+        for ch in raw:
+            att = self.attachments.get(ch)
+            if att:
+                if att.get("kind") == "text":
+                    out.append(str(att.get("text", "")))
+                else:
+                    images.append(att)
+                    out.append(str(att.get("label", "image")))
+            else:
+                out.append(ch)
+        return "".join(out), images
+
+    def insert_pasted_text(self, txt: str) -> bool:
+        txt_norm = txt.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+        if not txt_norm.strip():
+            self.status = "Clipboard text is empty"
+            self.dirty = True
+            return False
+        # Long/multi-line clipboard text becomes a compact orange chip.  Clicking the chip opens the full text.
+        if "\n" in txt_norm.rstrip("\n") or len(txt_norm) > 80:
+            body = txt_norm[:-1] if txt_norm.endswith("\n") and len(txt_norm) > 1 else txt_norm
+            nlines = len(body.splitlines()) or 1
+            label = f"{nlines} line" + ("" if nlines == 1 else "s")
+            token = self.new_attachment_token({"kind": "text", "text": body, "label": label})
+            self.insert_at_cursor(token)
+            self.status = f"Pasted text as {label} chip - click the chip to view full text"
+            return True
+        txt_one = txt_norm.replace("\n", " ")
+        self.insert_at_cursor(txt_one)
+        self.status = f"Pasted {len(txt_one)} characters from clipboard"
+        return True
+
+    def open_chip(self, token: str) -> bool:
+        att = self.attachments.get(token)
+        if not att:
+            return False
+        if att.get("kind") == "text":
+            self.modal = {"type": "viewtext", "title": f"Pasted text - {att.get('label', '')}",
+                          "text": str(att.get("text", "")), "scroll": 0}
+            self.dirty = True
+            return True
+        path = str(att.get("path", ""))
+        ok = open_image_viewer(path)
+        self.status = (f"Opened {att.get('label', 'image')} in image viewer" if ok
+                       else f"Cannot open image viewer for {path or att.get('label', 'image')}")
+        self.dirty = True
+        return ok
+
+    def remove_image_tokens(self) -> bool:
+        removed = False
+        new_chars = []
+        for ch in self.input:
+            att = self.attachments.get(ch)
+            if att and att.get("kind") == "image":
+                removed = True
+                continue
+            new_chars.append(ch)
+        if removed:
+            new_input = "".join(new_chars)
+            self.input = new_input
+            self.cursor = min(self.cursor, len(self.input))
+            self.prune_attachments()
+        return removed
+
     def attach_image_bytes(self, raw: bytes, mime: str, path_label: str):
         if len(raw) > 24 * 1024 * 1024:
             self.add_error("Image is larger than 24 MiB")
             return False
         b64 = base64.b64encode(raw).decode("ascii")
-        self.pending_images.append({"path": path_label, "mime": mime,
-                                    "data_uri": f"data:{mime};base64,{b64}", "size": len(raw)})
-        self.status = f"Attached image: {Path(path_label).name} ({len(raw) // 1024} KiB) · /image clear to remove"
-        self.add_info(f"Image attached to next message: {path_label} ({mime}, {len(raw) // 1024} KiB)")
+        self.image_counter += 1
+        label = f"image_{self.image_counter}"
+        att = {"kind": "image", "label": label, "path": path_label, "mime": mime,
+               "data_uri": f"data:{mime};base64,{b64}", "size": len(raw)}
+        token = self.new_attachment_token(att)
+        self.insert_at_cursor(token)
+        self.status = f"Attached {label}: {Path(path_label).name} ({len(raw) // 1024} KiB) - click chip to view"
         self.dirty = True
         return True
 
@@ -2742,8 +3126,10 @@ class App:
 
     def cmd_image(self, rest: str):
         if rest.strip().lower() in ("clear", "none"):
-            self.pending_images = []
-            self.status = "Image attachments cleared"
+            if self.remove_image_tokens():
+                self.status = "Image attachments removed"
+            else:
+                self.status = "No image attachments"
             self.dirty = True
             return
         p = rest.strip().strip('"').strip("'")
@@ -2756,7 +3142,8 @@ class App:
         self.attach_image_file(path)
 
     def paste_clipboard(self):
-        """Ctrl+V: paste an image from the clipboard if one is present, otherwise paste text."""
+        """Ctrl+V / context-menu Paste: image if the clipboard has one, otherwise text."""
+        self.popup = None
         img = clipboard_image_png()
         if img:
             d = cache_dir() / "pasted"
@@ -2773,17 +3160,49 @@ class App:
             self.status = "Nothing to paste (clipboard has no image or text)"
             self.dirty = True
             return
-        txt = txt.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
-        if not txt:
-            self.status = "Clipboard text is empty"
-            self.dirty = True
-            return
-        self.input = self.input[: self.cursor] + txt + self.input[self.cursor:]
-        self.cursor += len(txt)
-        self.ac_index = 0
-        self.status = f"Pasted {len(txt)} characters from clipboard"
+        self.insert_pasted_text(txt)
+
+    # ---- right-click context menu ----
+    def open_context_menu(self, x: int, y: int, token: str | None = None):
+        if token and token in self.attachments:
+            att = self.attachments[token]
+            items = [
+                {"id": "open_chip", "label": "Open image" if att.get("kind") == "image" else "View full text"},
+                {"id": "remove_chip", "label": "Remove"},
+                {"id": "close", "label": "Close menu"},
+            ]
+        else:
+            items = [
+                {"id": "paste", "label": "Paste from clipboard"},
+                {"id": "clear_input", "label": "Clear input"},
+                {"id": "copy_answer", "label": "Copy last answer"},
+                {"id": "close", "label": "Close menu"},
+            ]
+        self.popup = {"x": int(x), "y": int(y), "index": 0, "items": items, "token": token}
         self.dirty = True
 
+    def run_popup_action(self, item_id: str, token: str | None = None):
+        self.popup = None
+        if item_id == "paste":
+            self.paste_clipboard()
+        elif item_id == "clear_input":
+            self.input = ""
+            self.cursor = 0
+            self.attachments = {}
+            self.next_token_id = 0
+            self.image_counter = 0
+            self.ac_index = 0
+            self.status = "Input cleared"
+        elif item_id == "copy_answer":
+            self.copy_last(False)
+        elif item_id == "open_chip" and token:
+            self.open_chip(token)
+        elif item_id == "remove_chip" and token and token in self.attachments:
+            self.input = self.input.replace(token, "")
+            self.cursor = min(self.cursor, len(self.input))
+            self.prune_attachments()
+            self.status = "Attachment removed"
+        self.dirty = True
 
     # ---- modal key handling ----
     def handle_modal_key(self, ev: tuple[str, str]):
@@ -2792,6 +3211,23 @@ class App:
         if not m or kind != "key":
             return
         t = m.get("type")
+        if t == "viewtext":
+            if val == "esc":
+                self.modal = None
+            elif val == "up":
+                m["scroll"] = max(0, int(m.get("scroll", 0)) - 1)
+            elif val == "down":
+                m["scroll"] = int(m.get("scroll", 0)) + 1
+            elif val == "pgup":
+                m["scroll"] = max(0, int(m.get("scroll", 0)) - 8)
+            elif val == "pgdn":
+                m["scroll"] = int(m.get("scroll", 0)) + 8
+            elif val == "home":
+                m["scroll"] = 0
+            elif val == "end":
+                m["scroll"] = 10 ** 9
+            self.dirty = True
+            return
         if t == "models":
             entries = self.modal_model_entries()
             if val == "esc":
@@ -2989,6 +3425,30 @@ class App:
     # ---- main key handling ----
     def handle_key(self, ev: tuple[str, str]):
         kind, val = ev
+        if kind == "mouse":
+            self.handle_mouse(*val)
+            return
+        if kind == "key" and self.popup:
+            items = self.popup.get("items") or []
+            if val == "esc":
+                self.popup = None
+                self.dirty = True
+                return
+            if val == "up":
+                self.popup["index"] = max(0, int(self.popup.get("index", 0)) - 1)
+                self.dirty = True
+                return
+            if val == "down":
+                self.popup["index"] = min(max(0, len(items) - 1), int(self.popup.get("index", 0)) + 1)
+                self.dirty = True
+                return
+            if val == "enter":
+                idx = max(0, min(int(self.popup.get("index", 0)), max(0, len(items) - 1)))
+                if items:
+                    self.run_popup_action(items[idx]["id"], self.popup.get("token"))
+                return
+            self.popup = None
+            self.dirty = True
         if self.modal:
             t = self.modal.get("type")
             if t == "permission":
@@ -3059,10 +3519,13 @@ class App:
             self.toggle_plan_mode()
         elif val == "ctrl_tab":
             self.cycle_permission_mode()
+        elif val == "ctrl_t":
+            self.open_new_tab()
         elif val == "backspace":
             if self.cursor > 0:
                 self.input = self.input[: self.cursor - 1] + self.input[self.cursor :]
                 self.cursor -= 1
+                self.prune_attachments()
                 self.ac_index = 0
                 self.cursor_blink_on = True
                 self.last_blink = time.time()
@@ -3072,6 +3535,7 @@ class App:
                 cut = word_left_index(self.input, self.cursor)
                 self.input = self.input[:cut] + self.input[self.cursor :]
                 self.cursor = cut
+                self.prune_attachments()
                 self.ac_index = 0
                 self.cursor_blink_on = True
                 self.last_blink = time.time()
@@ -3079,12 +3543,14 @@ class App:
         elif val == "delete":
             if self.cursor < len(self.input):
                 self.input = self.input[: self.cursor] + self.input[self.cursor + 1 :]
+                self.prune_attachments()
                 self.ac_index = 0
                 self.dirty = True
         elif val == "ctrl_delete":
             if self.cursor < len(self.input):
                 cut = word_right_index(self.input, self.cursor)
                 self.input = self.input[: self.cursor] + self.input[cut:]
+                self.prune_attachments()
                 self.ac_index = 0
                 self.dirty = True
         elif val == "left":
@@ -3120,6 +3586,7 @@ class App:
         elif val == "ctrl_u":
             self.input = self.input[self.cursor:]
             self.cursor = 0
+            self.prune_attachments()
             self.ac_index = 0
             self.dirty = True
         elif val == "home":
@@ -3168,6 +3635,9 @@ class App:
             elif self.input:
                 self.input = ""
                 self.cursor = 0
+                self.attachments = {}
+                self.next_token_id = 0
+                self.image_counter = 0
                 self.ac_index = 0
                 self.dirty = True
         elif val == "ctrl_v":
@@ -3185,6 +3655,9 @@ class App:
             elif self.input:
                 self.input = ""
                 self.cursor = 0
+                self.attachments = {}
+                self.next_token_id = 0
+                self.image_counter = 0
                 self.ac_index = 0
                 self.dirty = True
             elif now - self.last_ctrl_c < 2.0:
@@ -3196,6 +3669,102 @@ class App:
         elif val == "ctrl_q":
             self.running = False
 
+
+    # ---- mouse handling (click tabs/+, click chips, click input to move cursor, right-click menu) ----
+    def input_click_index(self, x: int, y: int) -> int | None:
+        hit = self.input_hit
+        if not hit:
+            return None
+        top = int(hit["top"])
+        inner_h = int(hit["inner_h"])
+        if not (top <= y < top + inner_h):
+            return None
+        if not (4 <= x <= 3 + int(hit["cw"])):
+            return None
+        row_in_view = y - top
+        li = int(hit["view_start"]) + row_in_view
+        rows = hit["rows"]
+        text = self.input
+        if li < 0 or li >= len(rows):
+            return len(text)
+        row = rows[li]
+        col = max(0, x - 4)
+        for idx, ch, cx, w in row.get("entries") or []:
+            if col < cx:
+                return int(idx)
+            if col < cx + w:
+                return int(idx)
+        return row_end_index(row)
+
+    def handle_mouse(self, btn: str, x: int, y: int, pressed: bool):
+        if btn == "wheel_up":
+            if self.modal and self.modal.get("type") == "viewtext":
+                self.modal["scroll"] = max(0, int(self.modal.get("scroll", 0)) - 3)
+            elif not self.modal:
+                self.scroll += 3
+            self.dirty = True
+            return
+        if btn == "wheel_down":
+            if self.modal and self.modal.get("type") == "viewtext":
+                self.modal["scroll"] = int(self.modal.get("scroll", 0)) + 3
+            elif not self.modal:
+                self.scroll = max(0, self.scroll - 3)
+            self.dirty = True
+            return
+        if not pressed:
+            return  # release events are ignored
+
+        def chip_at(px: int, py: int) -> str | None:
+            for h in self.chip_hits:
+                if py == h["y"] and h["x0"] <= px <= h["x1"]:
+                    return h["token"]
+            return None
+
+        if btn == "right":
+            tok = chip_at(x, y)
+            self.open_context_menu(x, y, tok)
+            return
+
+        # Left click: open popup menu first
+        if btn == "left" and self.popup:
+            ph = getattr(self, "popup_hits", None)
+            items = self.popup.get("items") or []
+            if ph and ph["left"] <= x < ph["left"] + ph["width"] and ph["top"] <= y <= ph["inner_top"] + len(items):
+                idx = y - ph["inner_top"]
+                if 0 <= idx < len(items):
+                    self.run_popup_action(items[idx]["id"], self.popup.get("token"))
+                    return
+            self.popup = None
+            self.dirty = True
+            return
+
+        if self.modal:
+            return
+
+        # Tab bar (row 1): click a tab or the "+" button
+        if btn == "left" and y == 1:
+            ph = self.plus_hit
+            if ph and ph["x0"] <= x <= ph["x1"]:
+                self.open_new_tab()
+                return
+            for h in self.tab_hits:
+                if h["y"] == 1 and h["x0"] <= x <= h["x1"]:
+                    self.switch_tab(h["index"])
+                    return
+            return
+
+        if btn == "left":
+            tok = chip_at(x, y)
+            if tok:
+                self.open_chip(tok)
+                return
+            idx = self.input_click_index(x, y)
+            if idx is not None:
+                self.cursor = max(0, min(idx, len(self.input)))
+                self.cursor_blink_on = True
+                self.last_blink = time.time()
+                self.ac_index = 0
+                self.dirty = True
 
     # ---- event queue ----
     def drain_events(self):
@@ -3585,6 +4154,22 @@ class App:
             out.append("")
             out.append(c.accent + "  [Y] Allow once     [N] Deny     (Enter = Allow, Esc = Deny)" + RESET)
             out.append(c.dim + "  Tip: /permissions changes the mode (Ask for approval · Approve for me · Run automatically)" + RESET)
+        elif t == "viewtext":
+            out.append(c.accent + BOLD + "  " + str(m.get("title", "Pasted text")) + RESET)
+            out.append(c.dim + "  \u2191/\u2193 scroll \u00b7 PgUp/PgDn page \u00b7 Home/End \u00b7 Esc close" + RESET)
+            out.append("")
+            avail = max(10, inner_w - 4)
+            wrapped: list[str] = []
+            for raw in str(m.get("text", "")).split("\\n"):
+                wrapped.extend(hard_wrap(raw, avail) if raw else [""])
+            view_h = max(3, height - 5)
+            max_scroll = max(0, len(wrapped) - view_h)
+            scroll = max(0, min(int(m.get("scroll", 0)), max_scroll))
+            m["scroll"] = scroll
+            for ln in wrapped[scroll:scroll + view_h]:
+                out.append(c.input_bg + c.input_fg + "  " + ln.ljust(avail) + "  " + RESET)
+            if len(wrapped) > view_h:
+                out.append(c.dim + f"  {scroll + 1}-{min(len(wrapped), scroll + view_h)} of {len(wrapped)} lines" + RESET)
         elif t == "input":
             out.append(c.accent + BOLD + "  " + str(m.get("title", "Input")) + RESET)
             out.append(c.dim + "  " + str(m.get("hint", "")) + RESET)
@@ -3641,12 +4226,96 @@ class App:
                    + "─" * pad_b + c.menu_border + "╯" + RESET)
         return out[:max_rows]
 
+    def build_tab_bar(self, width: int) -> tuple[str, list[dict], dict | None]:
+        c = self.theme
+        n = max(1, len(self.tabs))
+        labels: list[str] = []
+        for i in range(n):
+            if i == self.active_tab:
+                items = self.items
+            else:
+                items = self.tabs[i].get("items") if i < len(self.tabs) else []
+            labels.append(self.tab_title_for(items or [], i))
+        plus_label = " + New tab "
+        budget = max(8, width - len(plus_label) - 2)
+        max_title = 20
+        while n > 1 and sum(min(len(t), max_title) + 4 for t in labels) > budget and max_title > 6:
+            max_title -= 1
+        parts: list[str] = []
+        hits: list[dict] = []
+        cur = 1
+        for i, title in enumerate(labels):
+            t = title if len(title) <= max_title else title[:max_title - 1] + "."
+            text = f" {i + 1} {t} "
+            if i != self.active_tab and cur + len(text) > max(1, width - len(plus_label)):
+                continue
+            if i == self.active_tab:
+                style = c.menu_sel_bg + c.menu_sel_fg
+            else:
+                style = c.bar_dim
+            parts.append(style + text + RESET)
+            hits.append({"x0": cur, "x1": cur + len(text) - 1, "y": 1, "index": i})
+            cur += len(text)
+            parts.append(c.bar_dim + "│" + RESET)
+            cur += 1
+        plus_hit = None
+        if cur + len(plus_label) - 1 <= width:
+            parts.append(c.bar + c.ok + BOLD + plus_label + RESET)
+            plus_hit = {"x0": cur, "x1": cur + len(plus_label) - 1, "y": 1}
+            cur += len(plus_label)
+        fill = max(0, width - (cur - 1))
+        line = "".join(parts) + c.bar + " " * fill + RESET
+        return line, hits, plus_hit
+
+    def overlay_popup(self, lines: list[str], width: int, height: int):
+        c = self.theme
+        p = self.popup or {}
+        items = p.get("items") or []
+        if not items:
+            self.popup = None
+            self.popup_hits = None
+            return
+        rows = len(items)
+        pw = max(len(str(it.get("label", ""))) for it in items) + 6
+        pw = max(12, min(pw, max(10, width - 2)))
+        total = rows + 2
+        left = max(1, min(int(p.get("x", 1)), max(1, width - pw)))
+        top = max(1, min(int(p.get("y", 1)), max(1, height - total + 1)))
+        prefix_n = left - 1
+        rest = max(0, width - prefix_n - pw)
+
+        def put(row: int, middle: str):
+            if 1 <= row <= len(lines):
+                lines[row - 1] = (c.bar + " " * prefix_n + c.menu_border + middle[0] + RESET
+                                  + middle[1] + RESET + c.menu_border + middle[2] + RESET
+                                  + c.bar + " " * rest + RESET)
+
+        put(top, ("╭", c.menu_border + "─" * (pw - 2), "╮"))
+        for i, it in enumerate(items):
+            selected = i == int(p.get("index", 0))
+            label = ("❯ " if selected else "  ") + str(it.get("label", ""))
+            if len(label) > pw - 2:
+                label = label[: pw - 3] + "."
+            content = label.ljust(pw - 2)
+            if selected:
+                inner = c.menu_sel_bg + c.menu_sel_fg + content
+            else:
+                inner = c.menu_bg + c.menu_fg + content
+            put(top + 1 + i, ("│", inner, "│"))
+        put(top + 1 + rows, ("╰", c.menu_border + "─" * (pw - 2), "╯"))
+        self.popup_hits = {"left": left, "top": top, "inner_top": top + 1, "width": pw, "rows": rows}
+
     def render(self, width: int, height: int):
         c = self.theme
         width = max(40, width)
         height = max(12, height)
         lines: list[str] = []
-        # header
+
+        # Row 1: tab bar with + New tab button
+        tab_line, self.tab_hits, self.plus_hit = self.build_tab_bar(width)
+        lines.append(tab_line)
+
+        # Row 2: header - "Granite-Basalt · Ready" (Ready moved right after the brand)
         model_txt = self.model or "no model"
         ep = ""
         if self.base_url:
@@ -3654,27 +4323,30 @@ class App:
         agent_name = next((a["name"] for a in AGENTS if a["id"] == self.agent), self.agent)
         perm_name = next((p["name"] for p in PERMISSION_MODES if p["id"] == self.permission_mode), self.permission_mode)
         spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[self.spinner_i % 10] if self.busy else "◆"
-        left = f" {spinner} {APP_NAME} "
+        state_txt = "Busy" if self.busy else "Ready"
+        left_plain = f" {spinner} {APP_NAME} · {state_txt} "
+        left_styled = (c.bar + " " + spinner + " " + c.primary + BOLD + APP_NAME + RESET + c.bar + " · "
+                       + c.ok + BOLD + state_txt + RESET + c.bar + " ")
         right_full = f"{model_txt} · {self.provider_name or ep or 'blank'} · {agent_name} · {perm_name} "
         right = right_full
-        if len(left) + len(right) + 2 > width:
-            right = clip_plain(f"{model_txt} · {self.provider_name or ep or 'blank'} · {agent_name} ", max(8, width - len(left) - 2))
-        gap = max(0, width - len(left) - len(right))
-        lines.append(c.bar + BOLD + left + " " * gap + right + RESET)
+        if len(left_plain) + len(right) + 2 > width:
+            right = clip_plain(f"{model_txt} · {self.provider_name or ep or 'blank'} · {agent_name} ", max(8, width - len(left_plain) - 2))
+        gap = max(0, width - len(left_plain) - len(right))
+        lines.append(left_styled + c.bar + " " * gap + right + " " + RESET)
         lines.append(c.border + "─" * width + RESET)
 
-        # Layout: header(2) + body + input box(5: top, 3 inner, bottom) + status(1)
+        # Layout: tab bar(1) + header(2) + body + input box(5) + status(1)
         inner_h = 3
-        body_h = max(2, height - 8)
+        body_h = max(2, height - 9)
         if self.modal:
-            body = self.build_modal_lines(width, body_h + 2)[:body_h]
+            body = self.build_modal_lines(width, body_h)[:body_h]
             while len(body) < body_h:
                 body.append("")
             lines.extend(body)
         else:
             tr = self.build_transcript(width)
             if not tr:
-                tr = [c.dim + "  Start a conversation. Type a prompt, or /models to choose a model." + RESET,
+                tr = [c.dim + "  Fresh session. Type a prompt to start, or /models to choose a model." + RESET,
                       c.dim + "  Type / for the command list. Ctrl+V pastes text or an image from the clipboard." + RESET]
             self.scroll = max(0, min(self.scroll, max(0, len(tr) - body_h)))
             end = len(tr) - self.scroll
@@ -3683,7 +4355,7 @@ class App:
             while len(body) < body_h:
                 body.append("")
             if self.scroll > 0:
-                body[-1] = c.warn + f"  ↓ scrolled {self.scroll} lines (PgDn to return) " + RESET
+                body[-1] = c.warn + f"  ↑ scrolled {self.scroll} lines (PgDn to return) " + RESET
             sugs = command_suggestions(self.input)
             if sugs and body_h >= 4:
                 self.ac_index = max(0, min(self.ac_index, len(sugs) - 1))
@@ -3691,53 +4363,92 @@ class App:
                 body = body[: body_h - len(drop)] + drop
             lines.extend(body)
 
-        # Input box: bright surface, colored border, left marker, 3 rows, custom blinking blue block cursor
+        # Input box: bright surface, colored border, green marker, 3 rows, blinking blue cursor and orange paste chips
         box_w = width
         cw = max(10, box_w - 4)
         cursor = max(0, min(self.cursor, len(self.input)))
-        wrapped, cur_line, cur_col = wrap_input_with_cursor(self.input, cw, cursor)
-        view_start = max(0, min(cur_line - inner_h + 1, max(0, len(wrapped) - inner_h)))
-        img_count = len(self.pending_images)
+        rows, cur_line, cur_col = layout_input(self.input, cw, cursor, self.token_width)
+        view_start = max(0, min(cur_line - inner_h + 1, max(0, len(rows) - inner_h)))
+        img_count = len(self.image_attachments())
         label = " Input" + (f" · {img_count} image(s)" if img_count else "") + " "
         top = (c.border + "╭─" + c.primary + BOLD + label + RESET + c.border
                + "─" * max(0, box_w - 3 - len(label)) + "╮" + RESET)
         lines.append(top)
+        inner_top_y = len(lines) + 1  # 1-based screen row of first input inner line
         show_cursor = self.cursor_blink_on
+        self.chip_hits = []
 
-        def plain_seg(text: str, fg: str) -> str:
-            text = text[:cw]
-            return c.input_bg + fg + text + " " * max(0, cw - len(text)) + RESET
+        def cell_style(st: str) -> str:
+            if st == "placeholder":
+                return c.input_dim
+            if st == "cursor":
+                return c.cursor_bg + c.cursor_fg
+            if st == "paste":
+                return c.paste_bg + c.paste_fg
+            if st == "cursor_token":
+                return c.cursor_bg + c.cursor_fg
+            return c.input_bg + c.input_fg
 
         for row in range(inner_h):
             li = view_start + row
-            raw = wrapped[li] if li < len(wrapped) else ""
+            y = inner_top_y + row
             placeholder_row = (not self.input and row == 0)
+            cells: list[tuple[str, str] | None] = [None] * cw
             if placeholder_row:
-                placeholder = "Type a message or / for commands · Shift+Enter newline · Ctrl+V paste image"
-                cells = list(placeholder[:cw].ljust(cw))
+                placeholder = "Type a message or / for commands"
+                for j, ch in enumerate(placeholder[: max(0, cw - 1)]):
+                    cells[1 + j] = (ch, "placeholder")
             else:
-                cells = list(raw[:cw].ljust(cw))
-            is_cursor_row = show_cursor and (placeholder_row or li == cur_line)
-            if is_cursor_row and 0 <= cur_col < cw:
-                before = "".join(cells[:cur_col])
-                cell = cells[cur_col]
-                after = "".join(cells[cur_col + 1:])
-                content = (c.input_bg + c.input_fg + before + c.input_bg + c.cursor_bg + c.cursor_fg + cell + RESET
-                           + c.input_bg + c.input_fg + after + RESET)
-            else:
-                fg = c.input_dim if placeholder_row else c.input_fg
-                content = c.input_bg + fg + "".join(cells) + RESET
-            inner_line = (c.input_border + "│" + RESET + c.input_bg + c.input_marker + "▌" + RESET + c.input_bg
-                          + " " + content + c.input_border + "│" + RESET)
+                if li < len(rows):
+                    for idx, ch, cx, w in rows[li].get("entries") or []:
+                        att = self.attachments.get(ch)
+                        if att:
+                            chip_txt = " " + str(att.get("label", "")) + " "
+                            is_cur_tok = (li == cur_line and idx == cursor and show_cursor)
+                            st = "cursor_token" if is_cur_tok else "paste"
+                            vis_w = min(w, cw - cx)
+                            if vis_w > 0:
+                                self.chip_hits.append({"x0": 4 + cx, "x1": 4 + cx + vis_w - 1, "y": y, "token": ch})
+                            for k in range(max(0, vis_w)):
+                                if 0 <= cx + k < cw:
+                                    cells[cx + k] = (chip_txt[k] if k < len(chip_txt) else " ", st)
+                        else:
+                            if 0 <= cx < cw:
+                                cells[cx] = (ch, "text")
+            for j in range(cw):
+                if cells[j] is None:
+                    cells[j] = (" ", "placeholder" if placeholder_row else "text")
+            cur_is_token = False
+            if self.input and cursor < len(self.input) and self.input[cursor] in self.attachments:
+                cur_is_token = True
+            if show_cursor and li == cur_line and not cur_is_token and 0 <= cur_col < cw:
+                ch_c = cells[cur_col][0] if cells[cur_col] else " "
+                cells[cur_col] = (ch_c, "cursor")
+            # Compose styled runs over the fixed-width cell grid
+            run_parts: list[str] = []
+            j = 0
+            while j < cw:
+                st = cells[j][1] if cells[j] else "text"
+                k = j
+                txt = ""
+                while k < cw and (cells[k][1] if cells[k] else "text") == st:
+                    txt += cells[k][0] if cells[k] else " "
+                    k += 1
+                run_parts.append(cell_style(st) + txt + RESET)
+                j = k
+            content = "".join(run_parts)
+            inner_line = (c.input_border + "│" + RESET + c.input_bg + c.input_marker + "▌" + RESET
+                          + c.input_bg + " " + content + c.input_border + "│" + RESET)
             lines.append(inner_line)
-        hint = " Ctrl+V paste text/image · Shift+Enter newline · / commands · Enter send "
+        self.input_hit = {"top": inner_top_y, "inner_h": inner_h, "view_start": view_start, "cw": cw, "rows": rows}
+        hint = " Ctrl+V paste · click a chip to view · / commands · Enter send "
         if len(hint) + 4 <= box_w:
             bottom = c.border + "╰─" + c.dim + hint + c.border + "─" * max(0, box_w - 3 - len(hint)) + "╯" + RESET
         else:
             bottom = c.border + "╰" + "─" * max(0, box_w - 2) + "╯" + RESET
         lines.append(bottom)
 
-        # Status bar: "Ready · Build/Plan" (Plan green), detail left; tokens / speeds / cost right
+        # Status bar: "Build/Plan · access mode · detail"; tokens / speeds / cost right.
         right = self.usage_metrics_text(False)
         left_w = width - len(right) - 3
         if left_w < 30:
@@ -3760,17 +4471,22 @@ class App:
             agent_style = (c.warn + BOLD) if self.agent == "plan" else (c.accent + BOLD)
             perm_label = next((p["name"] for p in PERMISSION_MODES if p["id"] == self.permission_mode), self.permission_mode)
             perm_style = c.secondary + BOLD
-            prefix_plain = "Ready · " + agent_label + " · " + perm_label
+            prefix_plain = agent_label + " · " + perm_label
             rest_txt = (" · " + rest) if rest else ""
             allowed_rest = max(0, left_w - 1 - len(prefix_plain) - 3)
             if rest and len(rest_txt) - 3 > allowed_rest:
                 rest_txt = " · " + clip_plain(rest, allowed_rest)
-            left_styled = (c.bar + " " + "Ready · " + agent_style + agent_label + c.bar + " · " + perm_style + perm_label
+            left_styled = (c.bar + " " + agent_style + agent_label + c.bar + " · " + perm_style + perm_label
                            + c.bar + rest_txt)
             left_len = 1 + len(prefix_plain) + len(rest_txt)
         pad = max(0, width - left_len - len(right) - 1)
         status_line = left_styled + " " * pad + c.accent + right + " " + RESET
         lines.append(status_line)
+
+        if self.popup:
+            self.overlay_popup(lines, width, height)
+        else:
+            self.popup_hits = None
 
         out = ["\x1b[H\x1b[?25l"]
         for i, line in enumerate(lines[:height]):
@@ -3778,8 +4494,6 @@ class App:
         sys.stdout.write("".join(out))
         sys.stdout.flush()
         self.last_render = time.time()
-
-
 
     # ---- cleanup ----
     def shutdown(self):
@@ -3796,6 +4510,17 @@ class App:
                                    creationflags=CREATE_NO_WINDOW)
                 else:
                     os.kill(int(env_pid), 15)
+            except Exception:
+                pass
+        # Session memory is in-memory only: closing the connection discards it for good.
+        seen: set[int] = set()
+        mems = [getattr(self, "memory", None)] + [t.get("memory") for t in getattr(self, "tabs", [])]
+        for mem in mems:
+            if mem is None or id(mem) in seen:
+                continue
+            seen.add(id(mem))
+            try:
+                mem.conn.close()
             except Exception:
                 pass
         self.save_session()
@@ -3829,7 +4554,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--api-key", default="", help="API key for --base-url")
     parser.add_argument("--model", help="initial model id")
     parser.add_argument("--engine", help="path to basalt.exe")
-    parser.add_argument("--fresh", action="store_true", help="do not restore last session")
+    parser.add_argument("--fresh", action="store_true", help="start with a clean window (always on; kept for compatibility)")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     return parser.parse_args(argv)
 
@@ -3855,7 +4580,9 @@ def main(argv: list[str]) -> int:
         signal.signal(signal.SIGINT, _on_sigint)
     except Exception:
         pass
-    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
+    # Alternate screen + hide cursor + enable mouse click reporting (SGR) so tabs, +, chips and
+    # input clicks work, and right-click reaches the TUI instead of the terminal's built-in paste.
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
     sys.stdout.flush()
     last_spin = 0.0
     try:
@@ -3889,7 +4616,7 @@ def main(argv: list[str]) -> int:
         app.shutdown()
         key_reader.restore()
         try:
-            sys.stdout.write(RESET + "\x1b[?25h\x1b[?1049l")
+            sys.stdout.write(RESET + "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
             sys.stdout.flush()
         except Exception:
             pass
