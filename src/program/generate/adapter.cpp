@@ -220,7 +220,9 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         basalt::log::error("basalt generate", "every --image needs an --image-at");
         return 2;
     }
-    std::vector<int32_t> toks(prompt.begin(), prompt.end());
+    std::vector<int32_t> toks;
+    toks.reserve(prompt.size());
+    for (int64_t t : prompt) toks.push_back((int32_t) t);
     // the pictures, encoded before the prompt runs
     std::vector<AdapterImage> blocks(images.size());
     for (size_t i = 0; i < images.size(); ++i) {
@@ -484,6 +486,14 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             const std::string line = basalt::model::gpu_parts_line(o.gpus, parts);
             if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
         }
+        // Options store pre-tokenized ids as int64_t; build the int32_t prompt explicitly instead of using the
+        // vector range constructor (which emits MSVC C4244 narrowing warnings for int64_t -> int32_t).
+        auto prompt32 = [&o]() {
+            std::vector<int32_t> p;
+            p.reserve(o.tokens.size());
+            for (int64_t t : o.tokens) p.push_back((int32_t) t);
+            return p;
+        };
         std::vector<int64_t> stop;
         if (o.stop_eos) stop = o.eos_ids;
         if (started.model->context() != 0) o.max_context = started.model->context();
@@ -493,7 +503,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");
             std::vector<basalt::model::ModelSession*> ss;
             for (auto& s : started.sessions) ss.push_back(s.get());
-            const std::vector<int32_t> prompt(o.tokens.begin(), o.tokens.end());
+            const std::vector<int32_t> prompt = prompt32();
             basalt::model::BatchCheck bc;
             const basalt::model::Result r = basalt::model::check_batch(ss.data(), (int) ss.size(), prompt, (int) std::max<int64_t>(o.max_new, 4),
                                                                        started.model->desc().n_vocab, bc);
@@ -514,7 +524,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (o.diag_gpu_same) return fatal_start_error("--diag-gpu-same: this model does not run a layer split with both stages on one GPU");
         if (o.diag_gpu_check) {   // the prompt and its greedy steps recorded, and compared with a reference run's trace
             if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");
-            const std::vector<int32_t> prompt(o.tokens.begin(), o.tokens.end());
+            const std::vector<int32_t> prompt = prompt32();
             std::string err;
             basalt::model::GpuTrace ref;   // a comparing run feeds the reference's picks, so each step sees the reference's context
             if (!o.diag_gpu_ref.empty() && !basalt::model::read_gpu_trace(o.diag_gpu_ref, ref, err)) return fatal_start_error(err);
