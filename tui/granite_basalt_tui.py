@@ -4441,7 +4441,12 @@ class App:
                           + c.input_bg + " " + content + c.input_border + "│" + RESET)
             lines.append(inner_line)
         self.input_hit = {"top": inner_top_y, "inner_h": inner_h, "view_start": view_start, "cw": cw, "rows": rows}
-        hint = " Ctrl+V paste · click a chip to view · / commands · Enter send "
+        # Bottom border of the input box shows the working directory (where the agent runs).
+        cwd_txt = str(self.cwd)
+        cwd_max = max(4, box_w - 6)
+        if len(cwd_txt) > cwd_max:
+            cwd_txt = "…" + cwd_txt[-(cwd_max - 1):]
+        hint = " " + cwd_txt + " "
         if len(hint) + 4 <= box_w:
             bottom = c.border + "╰─" + c.dim + hint + c.border + "─" * max(0, box_w - 3 - len(hint)) + "╯" + RESET
         else:
