@@ -16,6 +16,8 @@ from serve.models import chat_protocol, dialect_for  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 
 VISION_EXE = "basalt-vision"
+# architectures whose in-engine image input is verified on the Ampere fork and takes --vision dynamic by default
+AUTO_VISION_ARCHS = frozenset({"qwen4exp", "gemma4", "inkling2"})
 # llama.cpp's sampling keys in the GGUF metadata -> the request field each one defaults
 GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p": "top_p",
                  "general.sampling.top_k": "top_k", "general.sampling.min_p": "min_p",
@@ -114,6 +116,10 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
+    if vision == "auto":
+        # auto: an in-engine-vision pack of the Ampere-verified architectures that carries a vision projector gets
+        # image input on by default; other packs (and packs without one) stay off unless --vision asks for it
+        vision = "dynamic" if cfg["arch"] in AUTO_VISION_ARCHS and "vision/mmproj" in mf.sections else False
     if vision and dialect_for(cfg["arch"]).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")

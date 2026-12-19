@@ -634,6 +634,7 @@ def main() -> int:
         def announce():
             """After every weights load: the slot table once, then the weights line (no URL)."""
             engine = s.engine
+            first = first_load[0]
             if first_load[0]:
                 first_load[0] = False
                 if not a.mock_engine:
@@ -649,6 +650,9 @@ def main() -> int:
                 said_video[0] = True
                 state, _, why = video.partition(" ")
                 print(tagged("video", f"{state}, {why}" if s.dialect.video_pad else "off, this model reads no video"),
+                      flush=True)
+            if first:
+                print(tagged("ready", f"{s.model} loaded and ready: http://127.0.0.1:{a.port}/  (Ctrl+C to stop)"),
                       flush=True)
         return announce
 

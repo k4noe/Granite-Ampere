@@ -80,11 +80,13 @@ class LoadBars:
     CADENCE_KEEP = 0.9                                 # decay of the row's line interval: a maximum that forgets,
                                                        # so clustered lines never collapse the row's spacing
 
-    def __init__(self, out=None, gpus=None):
+    def __init__(self, out=None, gpus=None, waiting=False):
         self.out = out or sys.stdout
         self.lock = threading.RLock()                  # the narrator and a thread printing a server line share the screen
         self.gpus = list(gpus or [])                   # CUDA ordinal -> nvidia-smi number
         self.tty = self.out.isatty()
+        self.waiting_on = waiting                      # show a live "waiting: ..." row (the server's start)
+        self.waiting = ""                              # the row's text; empty: no row
         self.total = 0                                 # announced total bytes (0: none)
         self.into = ""                                 # where the engine places now: `cuda<N>`, `ram` or none
         self.into_pad = 0                              # the longest stage: the label's width
@@ -280,8 +282,16 @@ class LoadBars:
             pct = min(99, int(100 * self.done() / want)) if want > 0 else None
             return {"percent": pct, "gib": round(self.done() / 2**30, 1)}
 
+    def set_waiting(self, text: str) -> None:
+        """The live waiting row shown under the load bars on a terminal (empty: none)."""
+        with self.lock:
+            self.waiting = text if self.waiting_on else ""
+
     def lines(self) -> list[str]:
-        return [text for _, text in self._rows()]
+        out = [text for _, text in self._rows()]
+        if self.waiting:
+            out.append(f"[server] {self.waiting}")
+        return out
 
     def moved_lines(self) -> list[str]:
         """Rows for the heartbeat off a terminal: only the rows whose bytes moved since the previous call; the
@@ -404,6 +414,7 @@ class LoadBars:
         """The engine is up: replace the bars with the result line."""
         with self.lock:
             self._erase()
+            self.waiting = ""
             done = self.done()
             want = self.total or self.rows.get(self.WEIGHTS, {}).get("plan", 0)
             if done > 0 and done >= want:                  # a failed start is reported elsewhere
@@ -527,15 +538,17 @@ def start_errors(log: str | None, offset: int) -> list[str]:
 
 
 def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=20.0, out=None, gpus=None,
-                  on_progress=None, kv_rooms=None) -> None:
+                  on_progress=None, kv_rooms=None, waiting=False) -> None:
     """Show load progress and warnings from the engine log, with a heartbeat while idle. `on_progress(dict)` gets
     LoadBars.progress() after each batch of log lines. `kv_rooms`: the (target, bytes, tokens) the engine's INFO facts
-    gave for a session state that grows, which the caller fills before it sets `done`."""
+    gave for a session state that grows, which the caller fills before it sets `done`. `waiting`: show what the start
+    waits for (a live row with growing dots, percent and elapsed seconds on a terminal; in the heartbeat off one)."""
     global _active
-    bars = _active = LoadBars(out, gpus)
+    bars = _active = LoadBars(out, gpus, waiting=waiting)
     t0 = last = time.time()
     beat = t0                                # last busy heartbeat
     pos = offset
+    warmed = cached = False
     while True:
         stop = done.wait(0.05)               # often: a row's rate is timed by when its lines are read
         try:
@@ -569,8 +582,31 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
                     bars.say(f"[server] warning: {w}")
                 elif (r := engine_ram_floor(line)) is not None:
                     bars.say(tagged("ram", f"floor {r}"))
+                if "prompt path warmed" in line:
+                    warmed = True
+                if "checkpoint pool" in line or "VRAM free with everything loaded" in line:
+                    cached = True
         if on_progress is not None and chunk.count(b"\n"):
             on_progress(bars.progress())
+        if waiting:
+            prog = bars.progress()
+            pct = prog.get("percent")
+            if cached:
+                phase = "finalizing caches"
+            elif warmed:
+                phase = "warming up the model"
+            elif bars.done() > 0 or bars.total > 0:
+                phase = "loading model weights"
+            else:
+                phase = "starting the engine"
+            elapsed = time.time() - t0
+            detail = f" {pct}% ({prog['gib']:.1f} GiB)" if pct is not None else ""
+            if bars.tty:
+                dots = "." * (1 + int(elapsed * 2.5) % 8)
+                bars.set_waiting(f"waiting: {phase}{detail} {elapsed:.0f}s {dots}")
+            else:
+                # off a terminal: the heartbeat carries the waiting text as a text row (no dots)
+                bars.waiting = f"waiting: {phase}{detail} {elapsed:.0f}s"
         bars.refresh()
         if stop:
             for room in kv_rooms or ():
@@ -579,10 +615,12 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
             if _active is bars:
                 _active = None
             return
+        hb = min(heartbeat, 5.0) if waiting else heartbeat
         if not bars.tty and time.time() - beat >= heartbeat:     # busy heartbeat: print only rows that moved
             beat = time.time()
             for r in bars.moved_lines():
                 bars.say(r)                                        # prints nothing when no bytes moved
-        if time.time() - last > heartbeat:
+        if time.time() - last > hb:
             last = time.time()
-            bars.say(tagged("starting", f"{time.time() - t0:.0f}s"))
+            tail = f"  {bars.waiting}" if waiting and bars.waiting else ""
+            bars.say(tagged("starting", f"{time.time() - t0:.0f}s{tail}"))

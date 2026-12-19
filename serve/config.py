@@ -641,10 +641,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to "
                          "every model that takes it, a model entry that model's own; a list gives a flag several "
                          "values; the command line wins over it, for every model")
-    ap.add_argument("--vision", nargs="?", const="", default="off", type=vision_setting, metavar="MODE|GPU",
-                    help="image input: off (default), dynamic (inside the engine: it borrows expert-cache slots "
-                         "on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a "
-                         "GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card")
+    ap.add_argument("--vision", nargs="?", const="", default="auto", type=vision_setting, metavar="MODE|GPU",
+                    help="image input: auto (default: dynamic for a Qwen4, Gemma 4 or Inkling 2 pack with a vision projector, else off), "
+                         "off, dynamic (inside the engine: it borrows expert-cache slots on the main GPU while it "
+                         "reads an image, no standing VRAM), cpu (no VRAM, slow) or a GPU number, as nvidia-smi "
+                         "numbers them: the encoder sidecar, always on that card")
     ap.add_argument("--vision-exe", metavar="PATH",
                     help="custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); "
                          "default: basalt-vision beside the engine binary")

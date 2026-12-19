@@ -155,7 +155,7 @@ def make_handler(target: Service | Router):
     shared = router.shared                                  # the settings every model shares
 
     class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.1"                       # keep-alive for ordinary responses; SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
         disable_nagle_algorithm = True                      # streamed events go at once: no waiting for a coalesced segment
@@ -212,6 +212,7 @@ def make_handler(target: Service | Router):
             print(f"[server] error: refused Host {host!r} from {self.client_address[0]} "
                   f"(--api-key KEY, or --allowed-host)",
                   flush=True)
+            self.close_connection = True
             self._json(403, {"error": {"type": "forbidden", "message":
                              f"Host {host!r} is not allowed (DNS rebinding protection). Reaching the server under this "
                              f"name on purpose? Start the server with --allowed-host NAME, "
@@ -1037,9 +1038,11 @@ def make_handler(target: Service | Router):
             if self.sse_open:
                 return
             self.sse_open = True
+            self.close_connection = True                    # an event stream has no Content-Length: EOF ends it
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
             self.send_header("X-Accel-Buffering", "no")   # proxies pass each event at once
             self._cors()
             self.end_headers()

@@ -880,7 +880,7 @@ def child_env(cfg: dict) -> dict:
     return env
 
 
-VISION_MODES = ("off", "dynamic", "cpu")
+VISION_MODES = ("off", "auto", "dynamic", "cpu")
 VISION_USAGE = "vision: use one of " + ", ".join(VISION_MODES) + " or a GPU number, as nvidia-smi numbers them"
 
 
