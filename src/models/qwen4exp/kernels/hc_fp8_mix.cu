@@ -1316,46 +1316,75 @@ __global__ void ada_combine_norm_inject_kernel(AdaInputs o, const Bf* w_inject, 
     }
 }
 
+// Ampere (pre-sm_89) has no FP8 conversion instruction: __nv_cvt_fp8_to_halfraw is a branchy bit sequence per
+// byte.  A 256-entry shared table holds the exact floats of every E4M3 code, and each weight chunk is decoded once
+// and applied to the window's tokens, so the FP8 bytes and their conversions are shared across the window (the
+// per-token fmaf chains are unchanged and in the same order, so every output row is bitwise the T=1 row).
+constexpr int kAdaDownTile = 4;   // tokens a down CTA reads at once (weight rows re-read for larger windows)
+constexpr int kAdaUpTile = 16;    // tokens an up CTA mixes at once
+
+__device__ __forceinline__ void ada_load_fp8_lut(float* s_lut, int tid, int nthreads) {
+    for (int i = tid; i < 256; i += nthreads) s_lut[i] = ada_fp8_to_f32((std::uint8_t) i);
+    __syncthreads();
+}
+
 __global__ void ada_down_fp8_kernel(const Bf* normalized, const std::uint8_t* down_codes,
-                                    const std::uint16_t* down_scales, float* lo) {
-    const int t = blockIdx.y;
+                                    const std::uint16_t* down_scales, float* lo, int columns) {
+    __shared__ float s_lut[256];
+    ada_load_fp8_lut(s_lut, threadIdx.x, blockDim.x);
+    const int t0 = blockIdx.y * kAdaDownTile;
+    const int nt = min(kAdaDownTile, columns - t0);
+    if (nt <= 0) return;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.x * 4 + warp;
-    const Bf* xn = normalized + (std::int64_t) t * kAdaTotal;
     const std::uint8_t* w = down_codes + (std::int64_t) r * kAdaTotal;
 
-    float acc = 0.0f;
+    float acc[kAdaDownTile]{};
     for (int d = lane * 16; d < kAdaTotal; d += 32 * 16) {
         const uint4 w4 = *reinterpret_cast<const uint4*>(w + d);
-        const uint4 x0 = *reinterpret_cast<const uint4*>(xn + d);
-        const uint4 x1 = *reinterpret_cast<const uint4*>(xn + d + 8);
         const std::uint8_t* wb = reinterpret_cast<const std::uint8_t*>(&w4);
-        const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-        const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+        float wf[16];
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const float2 xf0 = __bfloat1622float2(xp0[p]);
-            const float2 xf1 = __bfloat1622float2(xp1[p]);
-            acc = fmaf(xf0.x, ada_fp8_to_f32(wb[2 * p]), acc);
-            acc = fmaf(xf0.y, ada_fp8_to_f32(wb[2 * p + 1]), acc);
-            acc = fmaf(xf1.x, ada_fp8_to_f32(wb[8 + 2 * p]), acc);
-            acc = fmaf(xf1.y, ada_fp8_to_f32(wb[8 + 2 * p + 1]), acc);
+        for (int i = 0; i < 16; ++i) wf[i] = s_lut[wb[i]];
+#pragma unroll
+        for (int t = 0; t < kAdaDownTile; ++t) {
+            if (t >= nt) break;
+            const Bf* xn = normalized + (std::int64_t) (t0 + t) * kAdaTotal;
+            const uint4 x0 = *reinterpret_cast<const uint4*>(xn + d);
+            const uint4 x1 = *reinterpret_cast<const uint4*>(xn + d + 8);
+            const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+            const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 xf0 = __bfloat1622float2(xp0[p]);
+                const float2 xf1 = __bfloat1622float2(xp1[p]);
+                acc[t] = fmaf(xf0.x, wf[2 * p], acc[t]);
+                acc[t] = fmaf(xf0.y, wf[2 * p + 1], acc[t]);
+                acc[t] = fmaf(xf1.x, wf[8 + 2 * p], acc[t]);
+                acc[t] = fmaf(xf1.y, wf[8 + 2 * p + 1], acc[t]);
+            }
         }
     }
-    acc = ada_warp_sum(acc);
-    if (lane == 0) {
-        const float sc = __bfloat162float(*reinterpret_cast<const Bf*>(down_scales + r));
-        lo[t * kAdaRank + r] = ada_silu(acc * sc * 0.25f);
+    const float sc = __bfloat162float(*reinterpret_cast<const Bf*>(down_scales + r));
+#pragma unroll
+    for (int t = 0; t < kAdaDownTile; ++t) {
+        if (t >= nt) break;
+        const float a = ada_warp_sum(acc[t]);
+        if (lane == 0) lo[(t0 + t) * kAdaRank + r] = ada_silu(a * sc * 0.25f);
     }
 }
 
 __global__ void ada_up_mix_fp8_kernel(const Bf* normalized, const float* lo, const std::uint8_t* up_codes,
-                                      const std::uint16_t* up_scales, float* mixed) {
-    __shared__ float s_lo[kAdaRank];
-    const int t = blockIdx.y;
+                                      const std::uint16_t* up_scales, float* mixed, int columns) {
+    __shared__ float s_lo[kAdaUpTile * kAdaRank];
+    __shared__ float s_lut[256];
+    ada_load_fp8_lut(s_lut, threadIdx.x, blockDim.x);
+    const int t0 = blockIdx.y * kAdaUpTile;
+    const int nt = min(kAdaUpTile, columns - t0);
+    if (nt <= 0) return;
     const int tid = threadIdx.x;
-    for (int i = tid; i < kAdaRank; i += blockDim.x) s_lo[i] = lo[t * kAdaRank + i];
+    for (int i = tid; i < nt * kAdaRank; i += blockDim.x) s_lo[i] = lo[(std::int64_t) t0 * kAdaRank + i];
     __syncthreads();
 
     const int grp = tid >> 3;   // 16 features per block
@@ -1363,7 +1392,7 @@ __global__ void ada_up_mix_fp8_kernel(const Bf* normalized, const float* lo, con
     const int j = blockIdx.x * 16 + grp;
     const int r0 = k * 32;
 
-    float mix_sum = 0.0f;
+    float mix_sum[kAdaUpTile]{};
 #pragma unroll
     for (int s = 0; s < kAdaStreams; ++s) {
         const int row = s * kAdaWidth + j;
@@ -1372,21 +1401,46 @@ __global__ void ada_up_mix_fp8_kernel(const Bf* normalized, const float* lo, con
         const uint4 w1 = *reinterpret_cast<const uint4*>(w + 16);
         const std::uint8_t* wb0 = reinterpret_cast<const std::uint8_t*>(&w0);
         const std::uint8_t* wb1 = reinterpret_cast<const std::uint8_t*>(&w1);
-        float dot = 0.0f;
+        float wf[32];
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            dot = fmaf(s_lo[r0 + i], ada_fp8_to_f32(wb0[i]), dot);
-            dot = fmaf(s_lo[r0 + 16 + i], ada_fp8_to_f32(wb1[i]), dot);
+            wf[i] = s_lut[wb0[i]];
+            wf[16 + i] = s_lut[wb1[i]];
+        }
+        float dot[kAdaUpTile]{};
+#pragma unroll
+        for (int t = 0; t < kAdaUpTile; ++t) {
+            if (t >= nt) break;
+            const float* l = s_lo + t * kAdaRank + r0;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                dot[t] = fmaf(l[i], wf[i], dot[t]);
+                dot[t] = fmaf(l[16 + i], wf[16 + i], dot[t]);
+            }
         }
 #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        for (int t = 0; t < kAdaUpTile; ++t) {
+            if (t >= nt) break;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) dot[t] += __shfl_xor_sync(0xffffffffu, dot[t], off);
+        }
         if (k == 0) {
             const float sc = __bfloat162float(*reinterpret_cast<const Bf*>(up_scales + row));
-            const float z = __bfloat162float(normalized[(std::int64_t) t * kAdaTotal + row]);
-            mix_sum += ada_sigmoid(dot * sc) * z;
+#pragma unroll
+            for (int t = 0; t < kAdaUpTile; ++t) {
+                if (t >= nt) break;
+                const float z = __bfloat162float(normalized[(std::int64_t) (t0 + t) * kAdaTotal + row]);
+                mix_sum[t] += ada_sigmoid(dot[t] * sc) * z;
+            }
         }
     }
-    if (k == 0) mixed[(std::int64_t) t * kAdaWidth + j] = mix_sum * 0.25f;
+    if (k == 0) {
+#pragma unroll
+        for (int t = 0; t < kAdaUpTile; ++t) {
+            if (t >= nt) break;
+            mixed[(std::int64_t) (t0 + t) * kAdaWidth + j] = mix_sum[t] * 0.25f;
+        }
+    }
 }
 }  // namespace
 #endif  // BASALT_CUDA_CC >= 89
@@ -1450,8 +1504,10 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     case AdaMode::Block: launch_combine.template operator()<AdaMode::Block>(); break;
     case AdaMode::Parts: launch_combine.template operator()<AdaMode::Parts>(); break;
     }
-    ada_down_fp8_kernel<<<dim3(kAdaRank / 4, a.T), 128, 0, stream>>>(s.normalized, down.codes, down.scales, s.lo);
-    ada_up_mix_fp8_kernel<<<dim3(kAdaWidth / 16, a.T), 128, 0, stream>>>(s.normalized, s.lo, up.codes, up.scales, a.mixed);
+    ada_down_fp8_kernel<<<dim3(kAdaRank / 4, (a.T + kAdaDownTile - 1) / kAdaDownTile), 128, 0, stream>>>(
+        s.normalized, down.codes, down.scales, s.lo, a.T);
+    ada_up_mix_fp8_kernel<<<dim3(kAdaWidth / 16, (a.T + kAdaUpTile - 1) / kAdaUpTile), 128, 0, stream>>>(
+        s.normalized, s.lo, up.codes, up.scales, a.mixed, a.T);
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     return cudaGetLastError() == cudaSuccess;
 #endif
@@ -1499,3 +1555,4 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
 }  // namespace hc_fp8_mix_internal
 
 }  // namespace basalt::kernels
+

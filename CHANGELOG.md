@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Ampere FP8 hyper-connection decode read (sm_86):** in `src/models/qwen4exp/kernels/hc_fp8_mix.cu`, the pre-sm_89 path no longer calls the branchy software `__nv_cvt_fp8_to_halfraw` for every weight byte. A shared 256-entry table holds the exact E4M3-to-float values, and the down/up kernels decode each weight chunk once and apply it to a tile of window tokens instead of re-reading and re-decoding the weights per token. Each token keeps the original `fmaf` order and addition tree, so rows are bitwise identical to the T=1 path (verified with cold greedy A/B runs across MTP spec 8/16/24 and dflash2 spec 32, plus a standalone FP8 up-kernel parity test for T=1..33). On the RTX 3060 12 GB, Qwen4-35B-A3B NVFP4 with `--drafter mtp`: 2,600-token counting prompt **172 -> 200 tok/s (+16%)**, short ocean paragraph **~76.5 -> ~85.8 tok/s (+12%)**, and the `hc-read0` + `hc-read1+router` GPU stages in the `--profile` window report fell from **17.3 to 12.2 ms/window (-30%)**.
+- **Qwen4 recommended launcher flags:** `Run_basalt.bat` and the README quick start now pass `--drafter mtp`. On the RTX 3060 12 GB, `--drafter mtp` beat the pack's default `dflash2` on a representative 300-token mixed prompt (~95 vs ~87 tok/s), and `--spec 8` (the MTP default) was the best of 4/8/12/16 in the sweep.
+
 ## [v0.7.2-granite.1] - 2026-12-19
 
 First Granite-Ampere snapshot (renamed from our Basalt-Ampere work to avoid colliding with `dunkman/Basalt-Ampere`). Base: `dunkman/Basalt-Ampere` `ampere-sm86` (v0.7.2) plus PR #3 (`jRodCt`) and PR #6 (`vadimbz`).

@@ -137,14 +137,14 @@ python3 -m venv .venv
 # Windows, from the repository root
 .\bin\basalt.exe serve "C:\AI\Model\basalt\Qwen4-35B-A3B-Basalt\Qwen4-35B-A3B-NVFP4.basalt" `
   --kv int8 --max-context 131072 --kv-resident 20480 --fit-max-tokens `
-  --ple-io direct --vram-reserve-mib 512 --ram-reserve-mib 4096
+  --ple-io direct --vram-reserve-mib 512 --ram-reserve-mib 4096 --drafter mtp
 ```
 
 ```sh
 # Linux
 ./bin/basalt serve /models/Qwen4-35B-A3B-NVFP4.basalt \
   --kv int8 --max-context 131072 --kv-resident 20480 --fit-max-tokens \
-  --ple-io direct --vram-reserve-mib 512 --ram-reserve-mib 4096
+  --ple-io direct --vram-reserve-mib 512 --ram-reserve-mib 4096 --drafter mtp
 ```
 
 Open `http://127.0.0.1:8080/` (or call `/v1/chat/completions`). The startup console shows a live `waiting: ...` progress line and ends with `[server] ready ... loaded and ready`. Images are on automatically for `qwen4exp`, `gemma4` and `inkling2` packs with a vision projector; pass `--vision off` to disable.
@@ -155,6 +155,7 @@ With `--kv int8 --max-context 131072 --kv-resident 20480 --fit-max-tokens`:
 
 - loaded 19.6 GiB: `cuda0=9.1GiB ram=10.5GiB`, KV `0.3/0.5GiB` VRAM, ceiling 131072 tokens;
 - a **15,040-token** prompt was read at about **1,736 tok/s** (8.7 s) and answered correctly; generation around 110 tok/s on a short reply;
+- after the Ampere `hc_fp8` decode fix, with `--drafter mtp` the same RTX 3060 decodes a short ocean paragraph at about **86 tok/s** (was about 77 tok/s) and a 2,600-token counting prompt at about **200 tok/s** (was about 172 tok/s, +16%); `--drafter mtp` was also faster than the default `dflash2` on a 300-token mixed prompt (about 95 vs 87 tok/s), and `--spec 8` was the best setting in a 4/8/12/16 sweep;
 - forcing smaller KV (`--kv q4_0 --max-context 32768 --kv-resident 20480`) uses about 0.2 GiB of VRAM for KV.
 
 If a harness reports `prompt (...) + max tokens (...) exceeds the context (8192)`, raise `--max-context` (e.g. `32768`, `65536` or `131072`) and add `--fit-max-tokens`; prompts longer than the configured context are still refused, never silently truncated.
