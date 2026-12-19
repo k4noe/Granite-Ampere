@@ -19,6 +19,7 @@
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_mxfp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -40,10 +41,12 @@ namespace {
 namespace bk = basalt::kernels;
 namespace mmq = basalt::prefill::mmq;
 namespace fp4 = basalt::prefill::fp4;
+namespace mxfp4 = basalt::prefill::mxfp4;
 namespace mxfp8 = basalt::prefill::mxfp8;
 namespace q8 = basalt::prefill::q8;
 
 constexpr int kTypeBF16 = 30;
+constexpr int kTypeMxfp4 = 39;
 constexpr int kTypeNvfp4 = 40;
 constexpr int kTypeMxfp8 = 46;
 constexpr int kOut = kHeads * kHeadDim;    // the attention output's width
@@ -525,6 +528,7 @@ public:
             const LayerWeights& w = m_.layer(l);
             if (!lane_runs(l)) continue;
             if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) continue;
+            if (w.gu_type == kTypeMxfp4 && w.d_type == kTypeMxfp4 && mxfp4_shape()) continue;
             if (!ready(w.gu_type, 2 * (int64_t) F) || !ready(w.d_type, E)) {
                 (void) cudaStreamSynchronize(strm());
                 return false;
@@ -1053,6 +1057,9 @@ private:
         if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) {
             return experts_mxfp8(w, n, rows);
         }
+        if (w.gu_type == kTypeMxfp4 && w.d_type == kTypeMxfp4 && mxfp4_shape()) {
+            return experts_mxfp4(w, n, rows);
+        }
         mmq::quantize(b().nrm, b().tok, b().xq, w.gu_type, E, E, pairs, strm());
         mmq::Product p;
         p.w = w.experts;
@@ -1145,6 +1152,7 @@ private:
 #if BASALT_CUDA_CC >= 100
     bool fp4_shape() const { return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
+    bool mxfp4_shape() const { return false; }   // Blackwell runs MXFP4 experts through MMQ
 #elif BASALT_CUDA_CC >= 86
     static bool ada_fp4_enabled() {
         static const bool on = []() {
@@ -1154,10 +1162,12 @@ private:
         return on;
     }
     bool fp4_shape() const { return g_.n_embd % 64 == 0 && g_.n_ff_exp % 64 == 0 && g_.n_expert <= 1024 && ada_fp4_enabled(); }
-    bool mxfp8_shape() const { return false; }
+    bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
+    bool mxfp4_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
 #else
     bool fp4_shape() const { return false; }
     bool mxfp8_shape() const { return false; }
+    bool mxfp4_shape() const { return false; }
 #endif
     bool experts_mxfp8(const LayerWeights& w, int n, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
@@ -1204,6 +1214,51 @@ private:
         moe_combine_f16(gu16, b().rw, rows, g_.n_used, b().moe, strm(), b().ids);
         return true;
     }
+    bool experts_mxfp4(const LayerWeights& w, int n, int rows) {
+        const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
+        const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
+        mxfp4::plan_blocks(b().bounds, n, b().blk_off, strm());
+        mxfp4::quantize_tokens(b().nrm, rows, E, E, b().xq, strm());
+        mxfp4::Product gu{};
+        gu.base = w.experts;
+        gu.stride = w.expert_stride;
+        gu.w_off = 0;
+        gu.w_rows = 2 * F;
+        gu.w_cols = E;
+        gu.n = n;
+        gu.act = b().xq;
+        gu.act_rows = rows;
+        gu.bounds = b().bounds;
+        gu.blk_off = b().blk_off;
+        gu.blocks = mxfp4::max_blocks(pairs, n);
+        gu.ids = b().tok;
+        auto* h16 = reinterpret_cast<uint16_t*>(b().h);
+        gu.dst_f16 = h16;
+        gu.ld_dst = F;
+        gu.swiglu = true;
+        gu.gate_softcap = g_.gate_softcap;
+        gu.up_softcap = g_.up_softcap;
+        if (!staged_ready(w)) return false;
+        mxfp4::run(gu, strm());
+        mxfp4::quantize_f16(h16, pairs, F, F, b().xq, strm());
+        mxfp4::Product d = gu;
+        d.swiglu = false;
+        d.ids = nullptr;
+        d.w_off = L.down_off;
+        d.w_rows = E;
+        d.w_cols = F;
+        d.act = b().xq;
+        d.act_rows = pairs;
+        auto* gu16 = reinterpret_cast<uint16_t*>(b().gu);
+        d.dst = nullptr;
+        d.dst_f16 = gu16;
+        d.dst_ids = b().dst;
+        d.ld_dst = E;
+        mxfp4::run(d, strm());
+        if (w.slot_map && !staging_read()) return false;
+        moe_combine_f16(gu16, b().rw, rows, g_.n_used, b().moe, strm(), b().ids);
+        return true;
+    }
     bool experts_fp4(const LayerWeights& w, int n, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
@@ -1243,10 +1298,11 @@ private:
         d.w_cols = F;
 #if BASALT_CUDA_CC >= 100
         d.a4 = b().a4h;
+        d.gs = b().gsh;
 #else
         d.a4 = h16;
+        d.gs = nullptr;
 #endif
-        d.gs = b().gsh;
         d.tile_off = b().tile_off;
         auto* gu16 = reinterpret_cast<uint16_t*>(b().gu);
         d.dst = nullptr;
