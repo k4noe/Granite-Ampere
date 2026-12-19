@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Basalt-Ampere build script (Linux x64 / WSL, GCC 13+ or Clang, CUDA 13, CMake 3.24+, Ninja)
+# Granite-Ampere build script (Linux x64 / WSL, GCC 13+ or Clang, CUDA 13, CMake 3.24+, Ninja)
 # Usage: ./build.sh [cuda_arch] [models]
 #   ./build.sh             -> sm_86, all models
 #   ./build.sh 86 all      -> same
@@ -23,7 +23,7 @@ for tool in cmake ninja nvcc; do
   fi
 done
 
-echo "[build] configuring Basalt-Ampere: CUDA arch sm_${ARCH}, models=${MODELS}"
+echo "[build] configuring Granite-Ampere: CUDA arch sm_${ARCH}, models=${MODELS}"
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES="${ARCH}" \

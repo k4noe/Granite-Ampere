@@ -1,8 +1,10 @@
-# Basalt-Ampere
+# Granite-Ampere
 
-**Basalt-Ampere** is a community fork of [Basalt](https://github.com/jesdga95/basalt) for NVIDIA Ampere (`sm_86`: RTX 30-series / RTX A-series) and Ada (`sm_89`: RTX 40-series) GPUs. It builds on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere), and keeps the local 3-tier design: **VRAM + system RAM + NVMe SSD**. The server speaks the OpenAI and Anthropic APIs and serves its own web console.
+**Granite-Ampere** is a community fork of [Basalt](https://github.com/jesdga95/basalt) for NVIDIA Ampere (`sm_86`: RTX 30-series / RTX A-series) and Ada (`sm_89`: RTX 40-series) GPUs. It builds on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere), and keeps the local 3-tier design: **VRAM + system RAM + NVMe SSD**. The server speaks the OpenAI and Anthropic APIs and serves its own web console.
 
 This tree adds the Ampere prompt kernels and server fixes needed to run NVFP4, MXFP8, MXFP4 and dense FP8 packs on RTX 30-series cards, together with the original fork's independent `sm_86` build support. All 10 model families build under `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=all`.
+
+**Fork lineage:** Granite-Ampere is a standalone repository renamed from our Basalt-Ampere work so it does not collide with `dunkman/Basalt-Ampere`. Its git `upstream` remote points to [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) (the standalone Ampere fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and [jesdga95/basalt](https://github.com/jesdga95/basalt/tree/main)). If GitHub shows a "forked from KurrynDev13/Basalt-Ada" banner, that is GitHub's fork-network metadata inherited from the upstream fork chain; create/push Granite-Ampere as a new standalone repository (not a GitHub fork) to have no parent banner while keeping the credits in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
 ## What this fork adds
 
@@ -14,7 +16,7 @@ This tree adds the Ampere prompt kernels and server fixes needed to run NVFP4, M
   - HTTP/1.1 keep-alive for ordinary responses (fixes intermittent connection resets that left the web console stuck at "Connecting"); SSE streams still close with `Connection: close`.
   - Automatic image input: `--vision auto` (the default) enables in-engine `dynamic` vision for `qwen4exp`, `gemma4` and `inkling2` packs that carry a `vision/mmproj` section. `--vision off` restores the old behaviour.
   - Startup waiting indicator with growing dots, percentage, GiB loaded, phase and elapsed seconds, plus a final `[server] ready ... loaded and ready` line.
-- **Branding, build scripts and documentation:** web console rebranded to Basalt-Ampere, `build.bat` for Windows and `build.sh` for Linux, and the supported-format documentation below.
+- **Branding, build scripts and documentation:** web console rebranded to Granite-Ampere, `build.bat` for Windows and `build.sh` for Linux, and the supported-format documentation below.
 
 ## Requirements
 
@@ -39,7 +41,7 @@ This tree adds the Ampere prompt kernels and server fixes needed to run NVFP4, M
 
 ### Not supported
 
-- **macOS** (Intel or Apple Silicon): Basalt requires NVIDIA CUDA; modern macOS has no CUDA support and Apple Silicon has no NVIDIA GPU. A Mac can only act as a browser/API client to a Basalt-Ampere server running on Windows or Linux.
+- **macOS** (Intel or Apple Silicon): Basalt requires NVIDIA CUDA; modern macOS has no CUDA support and Apple Silicon has no NVIDIA GPU. A Mac can only act as a browser/API client to a Granite-Ampere server running on Windows or Linux.
 - AMD/ROCm, Intel GPUs, CPU-only main path.
 - Blackwell (`sm_120`/`sm_121`) as the main card: use upstream [jesdga95/basalt](https://github.com/jesdga95/basalt) for Blackwell.
 
@@ -62,7 +64,7 @@ Verified end-to-end on a single **RTX 3060 12 GB (Windows)**: Qwen4-35B-A3B NVFP
 
 ## Supported weight and compute formats
 
-| Format | Type / layout | How Basalt-Ampere runs it on `sm_86` |
+| Format | Type / layout | How Granite-Ampere runs it on `sm_86` |
 |---|---|---|
 | **NVFP4** | Type 40: E2M1 codes, UE4M3 scale per 16 values, FP32 per-matrix scale; planes layout for dense (`NVFP4_PLANES`, type 45) | `prefill/moe_fp4.cu` and `prefill/fp4_dense.cu` Ampere branches: weights decode to FP16, `mma.m16n8k16` FP16 with FP32 accumulate |
 | **MXFP8** | Type 46: E4M3 codes, UE8M0 scale per 32 values (128-value blocks of 132 bytes) | New `src/prefill/moe_mxfp8_ampere.inc` (`prefill::mxfp8`): BF16 activations, weights dequantized to BF16 shared tiles, `mma.m16n8k16` BF16, fused SwiGLU/softcap/GELU epilogue |
@@ -168,7 +170,7 @@ If a harness reports `prompt (...) + max tokens (...) exceeds the context (8192)
 ## Credits and license
 
 - **Upstream:** [Basalt](https://github.com/jesdga95/basalt) by Jesus Gulfo (`jesdga95`) and contributors.
-- **Basalt-Ada / Basalt-Ampere:** [KurrynDev13](https://github.com/KurrynDev13), [dunkman](https://github.com/dunkman) and the Basalt-Ada/Basalt-Ampere contributors, including PR authors `jRodCt` (PR #3) and `vadimbz` (PR #6).
+- **Basalt-Ada / Basalt-Ampere upstream forks:** [KurrynDev13](https://github.com/KurrynDev13), [dunkman](https://github.com/dunkman) and the Basalt-Ada/Basalt-Ampere contributors, including PR authors `jRodCt` (PR #3) and `vadimbz` (PR #6). Granite-Ampere is the renamed standalone fork built on top of them.
 - **Code:** Strata (MIT), Infernix (Apache-2.0), ggml/llama.cpp (MIT), NInfer (Apache-2.0); see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 - **Models:** Qwen, DeepSeek, Tencent (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), Baidu (ERNIE-5.5-Flash), Google (Gemma 4), Unsloth GGUFs, NVIDIA NVFP4 checkpoints, QUASAR-QAT, z-lab.
 

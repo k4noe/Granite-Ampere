@@ -4,6 +4,6 @@ tests/data/native_experts/** -text
 docs/community/preset.json text eol=lf
 docs/community/runs/**/*.json text eol=lf
 
-# Basalt-Ampere build scripts: LF for sh, CRLF for bat on every checkout
+# Granite-Ampere build scripts: LF for sh, CRLF for bat on every checkout
 build.sh text eol=lf
 build.bat text eol=crlf

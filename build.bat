@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-rem Basalt-Ampere build script (Windows x64, Visual Studio Build Tools + CUDA + Ninja)
+rem Granite-Ampere build script (Windows x64, Visual Studio Build Tools + CUDA + Ninja)
 rem Usage: build.bat [cuda_arch] [models]
 rem   build.bat             -> sm_86, all models
 rem   build.bat 86 all      -> same
@@ -51,7 +51,7 @@ if errorlevel 1 (
   if errorlevel 1 exit /b 1
 )
 
-echo [build] configuring Basalt-Ampere: CUDA arch sm_%ARCH%, models=%MODELS%
+echo [build] configuring Granite-Ampere: CUDA arch sm_%ARCH%, models=%MODELS%
 cmake -S "%ROOT%." -B "%ROOT%build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=%ARCH% -DBASALT_MODELS=%MODELS% -DBUILD_TESTING=OFF
 if errorlevel 1 (
   echo [build] configure failed.
