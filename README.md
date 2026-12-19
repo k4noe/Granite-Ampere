@@ -149,6 +149,34 @@ python3 -m venv .venv
 
 Open `http://127.0.0.1:8080/` (or call `/v1/chat/completions`). The startup console shows a live `waiting: ...` progress line and ends with `[server] ready ... loaded and ready`. Images are on automatically for `qwen4exp`, `gemma4` and `inkling2` packs with a vision projector; pass `--vision off` to disable.
 
+### Granite-Basalt TUI (`--ui`)
+
+`basalt.exe --ui` opens the built-in terminal coding agent directly, with **no model loaded**. Everything stays on the local machine and no Node.js runtime is needed. (The Phase A MVP lives in `tui/granite_basalt_tui.py` and uses only the Python standard library; copy the `tui/` folder beside `bin/` in an installed runtime.)
+
+```powershell
+# standalone TUI, blank model
+.\bin\basalt.exe --ui
+
+# or launch a local .basalt model immediately
+.\bin\basalt.exe --ui "C:\AI\Model\basalt\Qwen4-35B-A3B-Basalt\Qwen4-35B-A3B-NVFP4.basalt"
+```
+
+Inside the TUI:
+
+| Command / key | What it does |
+|---|---|
+| `/models` | Pick a model: **Browse local model (.basalt only)** file browser, an auto-detected local Basalt server on `:8080`, or a configured online provider. Selecting a local `.basalt` file starts `basalt.exe serve <file>` on a free port, waits for `loaded`, and selects it automatically. |
+| `/provider add <name> <base_url> [api_key]` | Add an OpenAI-compatible online provider; `list` / `remove <name>` also work. `OPENAI_BASE_URL` / `OPENAI_API_KEY` (or `GRANITE_*`) are picked up automatically. |
+| `/image <path>` | Attach an image to the next message (sent as `image_url` data URI; use `/image clear` to remove). |
+| `/think none\|low\|medium\|high` | Reasoning effort; `none` disables thinking for faster coding answers. |
+| `/max-tokens N` | Output token budget (default 8192). |
+| `/theme [name\|random]` | Cycle/choose a random Granite-Basalt palette (5 built-in themes, persisted in config). |
+| `/copy`, `/copy-fence`, `Ctrl+Y` | Copy the last final answer as raw Markdown (or fenced), without the card border. |
+| `/skills`, `skill` tool | Lists/loads `SKILL.md` files from `.granite-basalt/skills`, `.granite/skills`, `.claude/skills`, `.opencode/skills`, and the config dir. |
+| `/new`, `/clear`, `/help`, `/quit` | Session/help commands. |
+
+The agent streams answers, uses OpenAI function calling with built-in tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `bash`, `webfetch`, `websearch`, `skill`), asks permission before mutating files or running shell commands, and wraps final answers in a copyable **FINAL ANSWER** card. `basalt.exe --ui --help` shows TUI flags (`--theme`, `--base-url`, `--api-key`, `--model`, `--engine`, `--fresh`).
+
 ### Verified RTX 3060 12 GB example (Qwen4-35B-A3B NVFP4)
 
 With `--kv int8 --max-context 131072 --kv-resident 20480 --fit-max-tokens`:

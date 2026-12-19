@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Granite-Basalt TUI (`basalt.exe --ui`):** `basalt.exe --ui` (also `--UI`, `-ui`, `ui`) now launches a standalone terminal coding agent with a blank model. `/models` offers a local `.basalt` file browser (strict `.basalt` extension filter) that starts `basalt.exe serve` on a free port and auto-selects the loaded model, auto-detection of a local Basalt server on `:8080`, and online OpenAI-compatible providers (`/provider add`, env `OPENAI_BASE_URL` / `OPENAI_API_KEY`). The TUI is a zero-dependency Python stdlib fallback (`tui/granite_basalt_tui.py`) because the Rust toolchain/crates network was unavailable; the C++ entrypoint forwards to it from `src/program/cli/ui.cpp`. Includes streaming SSE chat, reasoning toggle (`/think`), final-answer card with `Ctrl+Y` / `/copy`, random persisted themes, skills discovery, image attachments (`/image`), session restore, permission prompts, and tools `read`, `write`, `edit`, `patch`, `glob`, `grep`, `bash`, `webfetch`, `websearch`, `skill`. See `PLAN.MD` for the checklist and Phase A2 Rust port/Plan B.
+
 ### Changed
 
 - **Ampere FP8 hyper-connection decode read (sm_86):** in `src/models/qwen4exp/kernels/hc_fp8_mix.cu`, the pre-sm_89 path no longer calls the branchy software `__nv_cvt_fp8_to_halfraw` for every weight byte. A shared 256-entry table holds the exact E4M3-to-float values, and the down/up kernels decode each weight chunk once and apply it to a tile of window tokens instead of re-reading and re-decoding the weights per token. Each token keeps the original `fmaf` order and addition tree, so rows are bitwise identical to the T=1 path (verified with cold greedy A/B runs across MTP spec 8/16/24 and dflash2 spec 32, plus a standalone FP8 up-kernel parity test for T=1..33). On the RTX 3060 12 GB, Qwen4-35B-A3B NVFP4 with `--drafter mtp`: 2,600-token counting prompt **172 -> 200 tok/s (+16%)**, short ocean paragraph **~76.5 -> ~85.8 tok/s (+12%)**, and the `hc-read0` + `hc-read1+router` GPU stages in the `--profile` window report fell from **17.3 to 12.2 ms/window (-30%)**.

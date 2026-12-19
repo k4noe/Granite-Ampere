@@ -1,0 +1,101 @@
+# Granite-Basalt — Plan & Checklist
+
+Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) and Plan B remain pending.
+
+## PLAN A — Granite-Basalt TUI + `basalt.exe --ui`
+
+### Goals
+
+- `basalt.exe --ui` opens the Granite-Basalt TUI directly, with **no model loaded by default**.
+- `/models` lets the user choose:
+  - an online / OpenAI-compatible provider model (configured with `/provider add ...` or env),
+  - an existing local Basalt server (auto-detected on `127.0.0.1:8080`),
+  - a **local `.basalt` model** through a built-in file browser that filters to `.basalt` files and starts the server automatically.
+- TUI title/branding/paths/theme are **Granite-Basalt**, not OpenCode.
+- Random colored theme, persisted per install, different style from OpenCode.
+- Keep agent tools: read, write, edit, patch, glob, grep, bash/shell, webfetch, websearch, skill.
+- Keep skills: `SKILL.md` discovery from `.granite-basalt/skills`, `.granite/skills`, `.claude/skills`, `.opencode/skills`, and config dir.
+- Image input: `/image <path>` attaches an image to the next message; sends OpenAI `image_url` data URI so Basalt vision works.
+- Browsing: `websearch` + `webfetch` tools.
+- Final answers are wrapped in a bordered “Final Answer” card; raw Markdown is copyable with `Ctrl+Y` / `/copy`.
+
+### Implementation checklist
+
+#### Plan & docs
+- [x] Create `PLAN.MD` checklist (this file)
+- [x] Update `CHANGELOG.md` before commit/push
+- [x] Update `README.md` with `basalt.exe --ui` usage and `/models`, `/provider`, `/image`, `/copy`, `/theme`, `/skill`
+
+#### Launcher / entrypoint
+- [x] Add `basalt.exe --ui` (also `--UI`, `-ui`, `ui`) dispatch in C++ startup
+- [x] Add `src/program/cli/ui.cpp` / `ui.hpp`: locate `tui/granite_basalt_tui.py`, locate Python interpreter, forward args, keep user CWD, pass engine path via `GRANITE_BASALT_ENGINE`
+- [x] Add `ui.cpp` to CMake `basalt` target
+- [x] Rebuild `basalt.exe` and sync to `C:\AI\Inference_engine\Basalt_ampere\bin`
+- [x] Sync `tui/` to `C:\AI\Inference_engine\Basalt_ampere\tui`
+- [ ] Add Rust binary packaging/build integration (Phase A2)
+
+#### TUI (Phase A MVP — Python stdlib fallback)
+- [x] ANSI full-screen TUI using Python stdlib only (Rust toolchain missing and rustup/crates network unavailable in this environment; see Notes)
+- [x] Windows virtual-terminal + keyboard input (arrows, PgUp/PgDn, Backspace, Delete, Home/End, Ctrl+C/Ctrl+Y, POSIX raw fallback)
+- [x] Granite-Basalt header/logo/status/input/transcript layout
+- [x] Random theme palette, persisted in config; `/theme [name|random]`; 5 built-in themes (Basalt Ember, Magma Dusk, Granite Tide, Obsidian Moss, Cobalt Quarry)
+- [x] Streaming SSE chat against OpenAI-compatible `/v1/chat/completions`
+- [x] Reasoning content display + `/think none|low|medium|high`
+- [x] Final answer card + `Ctrl+Y` / `/copy` raw Markdown via clipboard (`clip`/pbcopy/xclip/wl-copy); `/copy-fence`
+- [x] `/models` modal:
+  - [x] Browse local `.basalt` files UI (directories + `.basalt` files only; case-insensitive extension filter; parent navigation)
+  - [x] Auto-detect local Basalt server at `http://127.0.0.1:8080/v1`
+  - [x] Online providers from config/env (`/provider add <name> <base_url> [api_key]`, `/provider list`, `/provider remove <name>`)
+  - [x] Model list refresh, select model
+- [x] Local model launch: spawn `basalt.exe serve <file>` on a free port 8080-8119, redirect logs to cache, poll `/health`, auto-select loaded model, stop server on exit/switch (`taskkill /T /F` on Windows)
+- [x] Qwen4 tuned auto-launch args (same as launcher incl. `--drafter mtp`, 131072 ctx, int8 KV, vision dynamic); other models use safe default `--fit-max-tokens --vision dynamic`; override via config `local_model_args`
+- [x] Agent tool loop with OpenAI function calling and permission prompt for mutating/shell tools (write/edit/patch/bash)
+- [x] Tools: read, write, edit, patch, glob, grep, bash (alias shell), webfetch, websearch, skill
+- [x] Skills discovery + `/skills` + `skill` tool
+- [x] Image attachment `/image <path>` and `/image clear`, MIME detection, base64 data URI
+- [x] Commands: `/help`, `/models`, `/model`, `/provider`, `/theme`, `/think`, `/max-tokens`, `/image`, `/copy`, `/copy-fence`, `/skills`, `/new`, `/clear`, `/quit`
+- [x] Session history saved locally (`%APPDATA%\granite-basalt\sessions\last.json` / config dir) and restored on next launch (`--fresh` to skip)
+- [x] Graceful cleanup: restore terminal, stop spawned model server
+- [x] `basalt.exe --ui --version` / `--help` verified through installed runtime
+- [x] Headless integration test: local `.basalt` launch → server ready (22s) → streaming chat "OK" → shutdown
+- [x] Mock SSE test: tool_call parse → `read` tool execute → tool result → final answer (2 API calls, no errors)
+- [x] Browser extension filter unit test: only `.basalt` / `.BASALT` files listed, other files excluded
+
+#### Acceptance for Phase A MVP
+- [x] `basalt.exe --ui` opens Granite-Basalt TUI standalone with blank model (entrypoint verified; fullscreen interactive recommended in a real terminal)
+- [x] `/models` shows local `.basalt` browser that only lists `.basalt` files
+- [x] Selecting a local `.basalt` file starts server, waits for loaded, and chats with it (headless integration passed)
+- [x] Selecting an online/OpenAI-compatible model works (implemented; live online endpoint not reachable from this environment, tested via mock SSE server)
+- [x] Streaming response, tool calls, skills, image attach, browsing tools implemented (network-dependent websearch/webfetch unverified live due no outbound network)
+- [x] Final answer wrapped and copyable with `Ctrl+Y` / `/copy` (clipboard tested: returns True and reads back)
+- [x] Operation without Node.js and without third-party Python packages
+
+### Known limitations / Phase A follow-ups
+- `basalt.exe serve MODEL --ui` not added yet; use `basalt.exe --ui` then `/models` (or `basalt.exe --ui MODEL.basalt` to auto-launch).
+- TUI is currently Python stdlib fallback; port to Rust (Phase A2) once toolchain/crates are available.
+- Online providers were validated with a local mock SSE server because `static.rust-lang.org` / external HTTPS is unreachable in this environment; websearch/webfetch likewise implemented but not live-tested.
+- Images require a vision-capable model (e.g. Qwen4 with `--vision dynamic`); attachment path only (no clipboard image paste yet).
+
+### Phase A2 — Rust port (after toolchain/crates available)
+- [ ] Port TUI to Rust (Ratatui/Crossterm or selected OpenCode Rust UI crates) with same command/behavior
+- [ ] Build script integration (`cargo build --release`, copy `granite-basalt-tui.exe` to `bin/`)
+- [ ] `basalt.exe --ui` prefers Rust binary then Python fallback
+
+## PLAN B — Engine / server to Rust (later, phased)
+
+Recommendation: **hybrid Rust host + CUDA C++ engine**, not a full CUDA rewrite now.
+
+- [ ] B0 Audit `/v1` API, SSE, tools, vision, model lifecycle, engine `--serve` protocol, golden fixtures
+- [ ] B1 `granite-serve` Rust single-model OpenAI-compatible server + engine child manager
+- [ ] B2 Switch `basalt.exe serve` wrapper to Rust server
+- [ ] B3 Port Python server features (auth, alias, vision, tools, slots, prompts, monitoring)
+- [ ] B4 Optional in-process IPC / C ABI to CUDA engine
+- [ ] B5 Merge `--ui` into Rust binary
+- [ ] B6 Evaluate moving light C++ host helpers/tokenizer to Rust; keep CUDA kernels in C++/CUDA
+
+## Notes / decisions log
+
+- 2026-12-19: Rust toolchain (`stable-x86_64-pc-windows-msvc`) was incomplete (missing manifest); `rustup` reinstall cannot download `static.rust-lang.org` from this environment (timeout). Cargo registry cache is empty. Therefore Phase A MVP is implemented in **Python stdlib only** as a working fallback, structured to port to Rust later (Phase A2) without changing CLI/behavior.
+- Local `.basalt` browser filters strictly to `.basalt` extension (case-insensitive).
+- `basalt.exe --ui` starts blank (no model); model selection lives in `/models`.
+- Local model auto-launch uses `basalt.exe` resolved via `GRANITE_BASALT_ENGINE` (set by C++ wrapper) or sibling lookup; config `%APPDATA%\granite-basalt\config.json` stores theme/providers/reasoning/max_tokens/last_model_dir/local_model_args.
