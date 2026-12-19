@@ -161,6 +161,7 @@ If a harness reports `prompt (...) + max tokens (...) exceeds the context (8192)
 
 ## Documentation
 
+- [Changelog](CHANGELOG.md)
 - [Running and configuration](docs/running.md)
 - [Configuration index](docs/configuration/index.md)
 - [Models](docs/models/index.md)

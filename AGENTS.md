@@ -15,3 +15,9 @@ machine) on Linux and Windows. A model runs on one Blackwell GPU, optionally wit
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
+
+## Granite-Ampere fork workflow
+
+- Repository: `https://github.com/k4noe/Granite-Ampere` (`origin`, the push target). `upstream` is fetch-only from `dunkman/Basalt-Ampere`; never push to `upstream`.
+- **Always update `CHANGELOG.md` before every push to GitHub.** Add the entries for the commits being pushed under `## [Unreleased]` (`Added`, `Changed`, `Fixed`, `Removed`) or cut a dated version heading; the changelog commit must be part of the same push. Do not push user-visible changes without a matching changelog entry.
+- Web console branding is **Granite-Ampere**; keep requirements, supported models and supported weight formats (NVFP4, MXFP8, MXFP4, FP8, int8, GGUF, KV formats) current in `README.md`.

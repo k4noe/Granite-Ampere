@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to **Granite-Ampere** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows the version line of its upstream base (`Basalt` / `Basalt-Ada` / `Basalt-Ampere`, currently `v0.7.2`).
+
+**Workflow rule:** every change pushed to `origin` (`https://github.com/k4noe/Granite-Ampere`) must update this file first. Put pending, unreleased work under `## [Unreleased]` in the appropriate subsection (`Added`, `Changed`, `Fixed`, `Removed`); when cutting a build/release, move those entries under a version heading with its date.
+
+## [Unreleased]
+
+## [v0.7.2-granite.1] - 2026-12-19
+
+First Granite-Ampere snapshot (renamed from our Basalt-Ampere work to avoid colliding with `dunkman/Basalt-Ampere`). Base: `dunkman/Basalt-Ampere` `ampere-sm86` (v0.7.2) plus PR #3 (`jRodCt`) and PR #6 (`vadimbz`).
+
+### Added
+
+- **Ampere `hc_fp8` prompt prefill fallback (sm_86):** tiled software-E4M3 fallback kernels for the FP8 hyper-connection prompt path, so Qwen4-35B-A3B NVFP4 packs (`hc_fp8`) run on RTX 30-series cards (from `jRodCt/Basalt-Ampere` PR #3).
+- **Dense FP8 E4M3 prefill fallback (sm_86):** branchless E4M3 -> FP16 unpack and `mma.m16n8k16` FP16 tensor-core path for `prefill::fp8` (used by Gemma 4 FP8 projections), plus the Ampere fixes for stale `hc_fused` int8 pointers and uninitialized Inkling `d.gs` (from `vadimbz/Basalt-Ampere` PR #6).
+- **Native Ampere MXFP8 prefill kernel (type 46):** BF16 activations, E4M3 x UE8M0 weights dequantized to BF16 shared-memory tiles, `mma.m16n8k16` BF16, double-buffered `cp.async`; wired into the Inkling 2 Mini prompt path.
+- **Native Ampere MXFP4 prefill kernel (type 39):** BF16 activations, E2M1 x E8M0 blocks dequantized to BF16 tiles, same tiling; wired into the Inkling 2 Mini prompt path, with `tests/kernels/moe_mxfp4_test.cpp` parity coverage.
+- **Server: automatic image input:** `--vision auto` (default) enables in-engine `dynamic` vision for `qwen4exp`, `gemma4` and `inkling2` packs carrying `vision/mmproj`; `--vision off` remains available.
+- **Server: startup waiting indicator:** live `waiting: <phase> <percent> (<GiB>) <elapsed>s <dots>` row on a terminal, text heartbeat off a terminal, and a final `[server] ready ... loaded and ready` line.
+- **Build scripts and docs:** `build.bat` (Windows x64) and `build.sh` (Linux x64) for `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=all`; rewritten `README.md` with requirements, supported models and supported weight/KV formats; `THIRD_PARTY_LICENSES` credits for `jesdga95/basalt` and `dunkman/Basalt-Ampere`.
+- **Launcher example:** updated `Run_basalt.bat` for Qwen4 with 131072 context, `--kv int8 --kv-resident 20480 --fit-max-tokens`.
+
+### Changed
+
+- **Project renamed to Granite-Ampere:** repository moved to `https://github.com/k4noe/Granite-Ampere`; web console branding (`index.html`, `monitor.html`, `app.js`, `mark.svg`), build scripts and documentation now say Granite-Ampere.
+- **Repository workflow:** `origin` points to `k4noe/Granite-Ampere` and is the default push target; `upstream` is fetch-only from `dunkman/Basalt-Ampere` (push disabled).
+
+### Fixed
+
+- **Server HTTP/1.1 keep-alive:** ordinary responses (static assets, JSON, health, models, non-streaming chat) keep the connection alive instead of closing after every HTTP/1.0 response, fixing intermittent connection resets that left the web console stuck at "Connecting"; SSE streams still send `Connection: close`.
+- **Stale `hc_fused` int8 pointers** cleared below `sm_90`.
+- **Inkling prompt `d.gs`** initialized to `nullptr` below `sm_100`.
+- **README/credits:** corrected upstream lineage and added the `dunkman/Basalt-Ampere` license entry.
+
+### Verified on RTX 3060 12 GB (Windows)
+
+- Qwen4-35B-A3B NVFP4: text, image (`vision_mode=dynamic`) and a 15,040-token prompt (~1,736 tok/s prefill) with `--kv int8 --max-context 131072 --kv-resident 20480 --fit-max-tokens`.
+- Gemma-4-26B-A4B NVFP4-F8: text, image and 400-token prompt (~581 tok/s prefill) after the FP8 prefill fallback.
+- Inkling-2-Mini NVFP4-MX8: text, image and long prompt (~1,239 tok/s prefill at 1,782 tokens) through the MXFP8 Ampere kernel.
+- `moe_mxfp4_test`: MXFP4 Ampere kernel parity passed against CPU reference.
