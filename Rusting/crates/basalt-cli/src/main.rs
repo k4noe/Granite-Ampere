@@ -10,6 +10,8 @@ mod flags;
 mod gpu_select;
 mod help;
 mod log;
+mod native_gemma4;
+mod native_inkling2;
 mod native_qwen4;
 mod options;
 mod serve_qwen4;
@@ -272,13 +274,21 @@ fn run_generate(argv: &[String]) -> i32 {
     // packages and the `--serve` stdin/stdout protocol (Phase R6) still forward to the reference
     // engine. `BASALT_RUST_NO_NATIVE_QWEN4=1` is an explicit A/B escape hatch back to the bridge,
     // and `BASALT_RUST_NATIVE_CLI_ONLY=1` keeps the Rust-only CLI path for its own tests.
-    let native_qwen4 = std::env::var_os("BASALT_RUST_NO_NATIVE_QWEN4").is_none()
-        && find_model(argv, true)
-            .ok()
-            .flatten()
-            .map(|(a, _)| a.arch() == "qwen4exp")
-            .unwrap_or(false);
-    if !native_qwen4
+    let model_arch = find_model(argv, true)
+        .ok()
+        .flatten()
+        .map(|(a, _)| a.arch().to_string())
+        .unwrap_or_default();
+    let is_serve = argv.iter().any(|a| a == "--serve");
+    // Phase R7: native generation for qwen4exp, gemma4 and inkling2. Serve is native for
+    // qwen4exp (R6); gemma4/inkling2 serve still forwards to the reference engine.
+    let native_model = std::env::var_os("BASALT_RUST_NO_NATIVE_QWEN4").is_none()
+        && match model_arch.as_str() {
+            "qwen4exp" => true,
+            "gemma4" | "inkling2" => !is_serve,
+            _ => false,
+        };
+    if !native_model
         && std::env::var_os("BASALT_RUST_NATIVE_CLI_ONLY").is_none()
         && std::env::var_os("BASALT_RUST_NO_BRIDGE").is_none()
     {
@@ -307,6 +317,12 @@ fn run_generate(argv: &[String]) -> i32 {
             return serve_qwen4::serve_qwen4(&o);
         }
         return native_qwen4::generate_qwen4(&o);
+    }
+    if ad.arch() == "gemma4" {
+        return native_gemma4::generate_gemma4(&o);
+    }
+    if ad.arch() == "inkling2" {
+        return native_inkling2::generate_inkling2(&o);
     }
     // The CLI layer is ported; other model execution kernels are not yet.
     log::error(
@@ -507,4 +523,5 @@ fn describe(path: &str) -> Result<(), Box<dyn std::error::Error>> {
         .into()),
     }
 }
+
 

@@ -141,6 +141,8 @@ struct CuDriver {
         *mut *mut c_void,
     ) -> CUresult,
     cuCtxSynchronize: unsafe extern "system" fn() -> CUresult,
+    cuMemHostAlloc: unsafe extern "system" fn(*mut *mut c_void, usize, u32) -> CUresult,
+    cuMemFreeHost: unsafe extern "system" fn(*mut c_void) -> CUresult,
     cuMemGetInfo_v2: unsafe extern "system" fn(*mut usize, *mut usize) -> CUresult,
     cuGetErrorString: unsafe extern "system" fn(CUresult, *mut *const c_char) -> CUresult,
 }
@@ -166,6 +168,8 @@ impl CuDriver {
             cuModuleGetFunction: unsafe { lib.symbol("cuModuleGetFunction")? },
             cuLaunchKernel: unsafe { lib.symbol("cuLaunchKernel")? },
             cuCtxSynchronize: unsafe { lib.symbol("cuCtxSynchronize")? },
+            cuMemHostAlloc: unsafe { lib.symbol("cuMemHostAlloc")? },
+            cuMemFreeHost: unsafe { lib.symbol("cuMemFreeHost")? },
             cuMemGetInfo_v2: unsafe { lib.symbol("cuMemGetInfo_v2")? },
             cuGetErrorString: unsafe { lib.symbol("cuGetErrorString")? },
         })
@@ -244,6 +248,19 @@ fn find_nvrtc_dll() -> CudaResult<PathBuf> {
         let p = PathBuf::from(p);
         if p.is_file() {
             return Ok(p);
+        }
+    }
+    // Prefer the NVRTC DLLs bundled beside this executable (build.bat copies them there).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("nvrtc64") && name.ends_with(".dll") {
+                        return Ok(e.path());
+                    }
+                }
+            }
         }
     }
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -404,6 +421,16 @@ impl Device {
 
     pub fn alloc(&self, bytes: usize) -> CudaResult<DeviceBuffer> {
         DeviceBuffer::new(self, bytes)
+    }
+
+    /// Page-locked host memory (CU_MEMHOSTALLOC_PORTABLE) for fast host-to-device copies.
+    pub fn alloc_pinned(&self, bytes: usize) -> CudaResult<PinnedBuffer> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let want = bytes.max(16);
+        unsafe {
+            self.inner.driver.check((self.inner.driver.cuMemHostAlloc)(&mut ptr, want, 0x01), "cuMemHostAlloc")?;
+        }
+        Ok(PinnedBuffer { device: self.inner.clone(), ptr: ptr as *mut u8, bytes: want })
     }
 
     pub fn buffer_from_bytes(&self, bytes: &[u8]) -> CudaResult<DeviceBuffer> {
@@ -616,6 +643,32 @@ impl Drop for Program {
     }
 }
 
+pub struct PinnedBuffer {
+    device: Rc<DeviceInner>,
+    ptr: *mut u8,
+    bytes: usize,
+}
+
+impl PinnedBuffer {
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.bytes) }
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.bytes) }
+    }
+    pub fn len_bytes(&self) -> usize { self.bytes }
+}
+
+impl Drop for PinnedBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = (self.device.driver.cuMemFreeHost)(self.ptr as *mut c_void);
+            }
+        }
+    }
+}
+
 pub struct DeviceBuffer {
     device: Rc<DeviceInner>,
     ptr: CUdeviceptr,
@@ -810,6 +863,10 @@ extern "C" __global__ void scale_add(const float* a, const float* b, float* out,
         assert!(prog.function("not_a_kernel").is_err());
     }
 }
+
+
+
+
 
 
 

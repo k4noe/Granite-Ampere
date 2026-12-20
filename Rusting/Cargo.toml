@@ -6,6 +6,8 @@ members = [
     "crates/basalt-quant",
     "crates/basalt-cli",
     "crates/basalt-model-qwen4exp",
+    "crates/basalt-model-gemma4",
+    "crates/basalt-model-inkling2",
     "crates/basalt-runtime",
     "crates/granite-basalt-tui",
 ]
@@ -21,6 +23,8 @@ basalt-container = { path = "crates/basalt-container" }
 basalt-quant = { path = "crates/basalt-quant" }
 basalt-cuda = { path = "crates/basalt-cuda" }
 basalt-model-qwen4exp = { path = "crates/basalt-model-qwen4exp" }
+basalt-model-gemma4 = { path = "crates/basalt-model-gemma4" }
+basalt-model-inkling2 = { path = "crates/basalt-model-inkling2" }
 basalt-runtime = { path = "crates/basalt-runtime" }
 
 serde_json = "1"
@@ -36,5 +40,6 @@ panic = "abort"
 # dependencies optimised even though the crates themselves stay debuggable.
 [profile.dev.package."*"]
 opt-level = 3
+
 
 

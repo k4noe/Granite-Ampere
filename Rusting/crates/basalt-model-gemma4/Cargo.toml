@@ -1,0 +1,13 @@
+[package]
+name = "basalt-model-gemma4"
+description = "The gemma4 architecture package: pack metadata, geometry, CUDA kernels and native SM86 engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+basalt-container.workspace = true
+basalt-quant.workspace = true
+basalt-cuda.workspace = true
+serde_json.workspace = true

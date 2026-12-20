@@ -13,5 +13,8 @@ path = "src/main.rs"
 [dependencies]
 basalt-container.workspace = true
 basalt-model-qwen4exp.workspace = true
+basalt-model-gemma4.workspace = true
+basalt-model-inkling2.workspace = true
 basalt-runtime.workspace = true
 serde_json.workspace = true
+

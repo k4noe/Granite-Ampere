@@ -27,15 +27,25 @@ The container reader accepts both version 2 (one file) and version 3 (one file o
 | `basalt-cuda` | Phase R5 dynamic CUDA driver + NVRTC loader: loads `nvcuda.dll` and the toolkit NVRTC at run time, compiles kernels to SM86 PTX with an on-disk cache, and provides RAII device buffers/kernel launch without linking CUDA import libraries |
 | `basalt-model-qwen4exp` | the independent `qwen4exp` package: geometry from `gguf_kv`, shape selection (`Flash`/`MoE`/`A3B`), dense-index weight metadata (including the `hc_fp8` rows), the per-layer shape checks of `layout.cpp`, Phase R4 typed weight provider (`PackWeights` over gguf/dense/dense_i8/hc_fp8/experts/mtp/dflash2 with row-int8, FP8-row and NVFP4 expert decoding), the CPU FP32 reference forward, and Phase R5/R6 SM86 CUDA kernel source + `Qwen4CudaEngine` (compressed dense weights on GPU, GPU GDN/QSA/PLE caches, bounded VRAM/RAM/SSD expert cache, conversation `EngineSnapshot` capture/restore, control-vector steering) |
 | `basalt-runtime` | Phase R2/R3 runtime API: `SessionConfig`, `TokenEvent`, `EngineError`, `EngineBackend` trait, lifecycle-managing `EngineSession`, `ReferenceBackend` subprocess bridge, `.basalt` Qwen tokenizer (byte-level BPE + qwen35 pre-tokenizer), output assembler and greedy/sampled token selection with Philox |
+| `basalt-model-gemma4` | Phase R7 independent Gemma 4 package: pack/geometry parser, SM86 CUDA kernels and `Gemma4CudaEngine` (FP8 dense, BF16 embedding, hybrid SWA/full attention with partial RoPE, NVFP4 top-8 experts, expert cache) |
+| `basalt-model-inkling2` | Phase R7 independent Inkling 2 package: pack/geometry/walk parser, Q8_0/NVFP4/MXFP8 CUDA kernels and `Inkling2CudaEngine` (looped layer walk, loop controllers, relative-bias/sink attention, short convolutions, NVFP4/MXFP8 experts) |
 | `granite-basalt-tui` | Phase A2 Rust TUI (Ratatui/Crossterm): chat, streaming SSE, model browser/launcher, tools, skills, commands, permissions |
-| `basalt-cli` | `basalt-rust`: `inspect`/`describe`, native Qwen4 generation, and the Phase R6 native stdin/stdout serve protocol (`serve_qwen4.rs`: `GEN`/`GENT`, solo-compatible slot commands, streaming `T`/`P`/`PP`, prompt-cache `RESUME`/`REUSED`, RAM conversation cache with `CONV` facts, control vectors). `INFO` currently advertises `batch_slots=0` (serialized requests; true concurrent slot batching and disk conversation tier are still open) |
+| `basalt-cli` | `basalt-rust`: `inspect`/`describe`, native Qwen4/Gemma 4/Inkling 2 generation, and the Phase R6 native stdin/stdout serve protocol (`serve_qwen4.rs`: `GEN`/`GENT`, solo-compatible slot commands, streaming `T`/`P`/`PP`, prompt-cache `RESUME`/`REUSED`, RAM conversation cache with `CONV` facts, control vectors). `INFO` currently advertises `batch_slots=0` (serialized requests; true concurrent slot batching and disk conversation tier are still open); Gemma 4/Inkling 2 `--serve` still bridges to the reference engine |
 
 ```
-cargo build --release
+build.bat            # release workspace (fat LTO + strip) + DLLs beside basalt-rust.exe
+build.bat --with-cpp # also build the copied C++ engine in cpp\ and copy its binaries beside the exe
 cargo test  --release
 cargo run   --release --bin basalt-rust -- inspect  <pack.basalt> [-v]
 cargo run   --release --bin basalt-rust -- describe <pack.basalt>
+cargo run   --release --bin basalt-rust -- --model <pack.basalt> --tokens 2 --max-new 16 --greedy
 ```
+
+`build.bat` sets `CARGO_PROFILE_RELEASE_LTO=fat`, strips symbols, compresses with UPX
+`--best --lzma` when UPX is on PATH, and copies `cudart`/`cublas`/`cublasLt` plus
+`nvrtc64*.dll`/`nvrtc-builtins*.dll`/`nvjitlink*.dll` next to `basalt-rust.exe`. The copied
+C++ source lives in `cpp/`; `--with-cpp` configures it for `sm_86` with `qwen4exp;gemma4;inkling2`
+by default (`BASALT_CPP_MODELS` overrides).
 
 ## What the container is
 

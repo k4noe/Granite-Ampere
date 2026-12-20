@@ -82,24 +82,57 @@ impl LiteralSet {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pretok {
+    Qwen35,
+    Whole,
+    Inkling2,
+}
+
+impl Pretok {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "gemma4" => Pretok::Whole,
+            "inkling2" => Pretok::Inkling2,
+            _ => Pretok::Qwen35,
+        }
+    }
+}
+
 pub struct Tokenizer {
     raw: Vec<Vec<u8>>,
     special: Vec<bool>,
     byte_id: [i32; 256],
+    spm_ascii: [i32; 128],
+    spm_space_id: i32,
+    spm: bool,
+    chars: HashMap<Vec<u8>, i32>,
     merges: HashMap<(i32, i32), (u32, i32)>,
     always: LiteralSet,
     all: LiteralSet,
     ignore_merges: bool,
     whole: HashMap<Vec<u8>, i32>,
     memo: HashMap<Vec<u8>, Vec<i32>>,
+    pretok: Pretok,
 }
 
 impl Tokenizer {
     pub fn load(vocab_json: &str, merges_txt: &str, types_json: &str) -> Result<Self, String> {
-        Self::load_with_ignore_merges(vocab_json, merges_txt, types_json, false)
+        Self::load_with_modes(vocab_json, merges_txt, types_json, false, false, Pretok::Qwen35)
     }
 
     pub fn load_with_ignore_merges(vocab_json: &str, merges_txt: &str, types_json: &str, ignore_merges: bool) -> Result<Self, String> {
+        Self::load_with_modes(vocab_json, merges_txt, types_json, ignore_merges, false, Pretok::Qwen35)
+    }
+
+    pub fn load_with_modes(
+        vocab_json: &str,
+        merges_txt: &str,
+        types_json: &str,
+        ignore_merges: bool,
+        spm: bool,
+        pretok: Pretok,
+    ) -> Result<Self, String> {
         let types_val: serde_json::Value = serde_json::from_str(types_json).map_err(|e| format!("token_type.json: {e}"))?;
         let types: Vec<i64> = types_val
             .as_array()
@@ -124,13 +157,37 @@ impl Tokenizer {
         let mut raw: Vec<Vec<u8>> = vec![Vec::new(); n];
         let mut special = vec![false; n];
         let mut have: Vec<u8> = vec![0; n];
+        let mut fallback: Vec<bool> = vec![false; n];
+        let mut byte_id = [-1i32; 256];
         let mut by_bytes: HashMap<Vec<u8>, i32> = HashMap::new();
         let mut literals_all: Vec<Literal> = Vec::new();
         let mut bytes = Vec::new();
         for (key, id) in entries {
             let id_usize = id as usize;
-            let pure = unspell(&key, &mut bytes);
             let ty = if id_usize < types.len() { types[id_usize] } else { -1 };
+            if spm && ty == 6 {
+                let t = key.as_bytes();
+                let hex = |c: u8| -> Option<u8> {
+                    match c {
+                        b'0'..=b'9' => Some(c - b'0'),
+                        b'A'..=b'F' => Some(c - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if t.len() != 6 || &t[..3] != b"<0x" || t[5] != b'>' {
+                    return Err("token_type.json: a byte-fallback token that is not <0xNN>".into());
+                }
+                let (Some(hi), Some(lo)) = (hex(t[3]), hex(t[4])) else {
+                    return Err("token_type.json: a byte-fallback token that is not <0xNN>".into());
+                };
+                let b = hi * 16 + lo;
+                raw[id_usize] = vec![b];
+                have[id_usize] = 2;
+                fallback[id_usize] = true;
+                byte_id[b as usize] = id as i32;
+                continue;
+            }
+            let pure = unspell(&key, &mut bytes);
             if ty == 3 || ty == 4 {
                 bytes = key.as_bytes().to_vec();
                 literals_all.push(Literal { text: key.as_bytes().to_vec(), id: id as i32, control: ty == 3 });
@@ -143,7 +200,7 @@ impl Tokenizer {
             if id < types.len() { types[id] } else { -1 }
         };
         for id in 0..raw.len() {
-            if have[id] == 0 {
+            if have[id] == 0 || fallback[id] {
                 continue;
             }
             let key = raw[id].clone();
@@ -153,11 +210,43 @@ impl Tokenizer {
                 by_bytes.insert(key, id as i32);
             }
         }
-        let mut byte_id = [-1i32; 256];
-        for b in 0..256usize {
-            let key = vec![b as u8];
-            if let Some(id) = by_bytes.get(&key) {
-                byte_id[b] = *id;
+        let mut spm_ascii = [-1i32; 128];
+        let mut chars: HashMap<Vec<u8>, i32> = HashMap::new();
+        let mut spm_space_id = -1i32;
+        if spm {
+            for b in 0..256usize {
+                if byte_id[b] < 0 {
+                    return Err("sentencepiece vocabulary without a byte-fallback token for every byte".into());
+                }
+            }
+            for (bytes_of, &id) in &by_bytes {
+                let ty = type_of(id as usize);
+                if ty == 3 || ty == 4 || bytes_of.is_empty() {
+                    continue;
+                }
+                if let Ok(s) = std::str::from_utf8(bytes_of) {
+                    let mut it = s.chars();
+                    if let (Some(c), None) = (it.next(), it.next()) {
+                        chars.insert(bytes_of.clone(), id);
+                        if bytes_of.len() == 1 && bytes_of[0] < 0x80 {
+                            spm_ascii[bytes_of[0] as usize] = id;
+                        }
+                        let _ = c;
+                    }
+                }
+            }
+            spm_space_id = spm_ascii[b' ' as usize];
+            for b in 0..128usize {
+                if spm_ascii[b] < 0 {
+                    spm_ascii[b] = byte_id[b];
+                }
+            }
+        } else {
+            for b in 0..256usize {
+                let key = vec![b as u8];
+                if let Some(id) = by_bytes.get(&key) {
+                    byte_id[b] = *id;
+                }
             }
         }
         let mut whole = HashMap::new();
@@ -207,12 +296,17 @@ impl Tokenizer {
             raw,
             special,
             byte_id,
+            spm_ascii,
+            spm_space_id,
+            spm,
+            chars,
             merges,
             always: LiteralSet::build(always_lits),
             all: LiteralSet::build(all_lits),
             ignore_merges,
             whole,
             memo: HashMap::new(),
+            pretok,
         })
     }
 
@@ -227,7 +321,25 @@ impl Tokenizer {
         let vocab = get("tokenizer/vocab.json")?;
         let merges = get("tokenizer/merges.txt")?;
         let types = get("tokenizer/token_type.json")?;
-        Self::load(&vocab, &merges, &types)
+        let meta_raw = mf.section_bytes("meta").map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta: serde_json::Value = serde_json::from_slice(meta_raw).map_err(|e| format!("meta: {e}"))?;
+        let arch = meta
+            .get("gguf_kv")
+            .and_then(|kv| kv.get("general.architecture"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let pre = meta
+            .get("gguf_kv")
+            .and_then(|kv| kv.get("tokenizer.ggml.pre"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(arch);
+        let pretok = Pretok::from_name(pre);
+        let (spm, ignore_merges) = match pre {
+            "gemma4" => (true, false),
+            "inkling2" => (false, true),
+            _ => (false, false),
+        };
+        Self::load_with_modes(&vocab, &merges, &types, ignore_merges, spm, pretok)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -264,32 +376,7 @@ impl Tokenizer {
         self.merges.get(&(left, right)).copied()
     }
 
-    fn merge_piece(&mut self, p: &[u8], out: &mut Vec<i32>) -> Result<(), String> {
-        if self.ignore_merges {
-            if let Some(id) = self.whole.get(p) {
-                out.push(*id);
-                return Ok(());
-            }
-        }
-        if p.is_empty() {
-            return Ok(());
-        }
-        if p.len() == 1 {
-            let id = self.byte_id[p[0] as usize];
-            if id < 0 {
-                return Err("a byte has no token in the vocabulary".into());
-            }
-            out.push(id);
-            return Ok(());
-        }
-        let mut sym: Vec<i32> = Vec::with_capacity(p.len());
-        for &b in p {
-            let id = self.byte_id[b as usize];
-            if id < 0 {
-                return Err("a byte has no token in the vocabulary".into());
-            }
-            sym.push(id);
-        }
+    fn merge_symbols(&self, mut sym: Vec<i32>, out: &mut Vec<i32>) {
         while sym.len() >= 2 {
             let mut best_rank = u32::MAX;
             let mut best_pos = 0usize;
@@ -310,11 +397,100 @@ impl Tokenizer {
             sym.remove(best_pos + 1);
         }
         out.extend(sym);
+    }
+
+    fn merge_piece(&mut self, p: &[u8], out: &mut Vec<i32>) -> Result<(), String> {
+        if self.ignore_merges {
+            if let Some(id) = self.whole.get(p) {
+                out.push(*id);
+                return Ok(());
+            }
+        }
+        if p.is_empty() {
+            return Ok(());
+        }
+        if self.spm {
+            let mut sym: Vec<i32> = Vec::with_capacity(p.len());
+            let mut i = 0usize;
+            while i < p.len() {
+                let b = p[i];
+                if b < 0x80 {
+                    if p.len() == 1 {
+                        sym.push(self.spm_ascii[b as usize]);
+                        i += 1;
+                        continue;
+                    }
+                    let id = self.spm_ascii[b as usize];
+                    if id >= 0 {
+                        sym.push(id);
+                    }
+                    i += 1;
+                } else if b == 0xE2 && i + 2 < p.len() && p[i + 1] == 0x96 && p[i + 2] == 0x81 {
+                    if self.spm_space_id >= 0 {
+                        sym.push(self.spm_space_id);
+                    } else {
+                        sym.push(self.byte_id[0xE2]);
+                        sym.push(self.byte_id[0x96]);
+                        sym.push(self.byte_id[0x81]);
+                    }
+                    i += 3;
+                } else {
+                    let len = if b >> 5 == 0b110 { 2 } else if b >> 4 == 0b1110 { 3 } else if b >> 3 == 0b11110 { 4 } else { 1 };
+                    let len = len.min(p.len() - i);
+                    let key = p[i..i + len].to_vec();
+                    if let Some(&id) = self.chars.get(&key) {
+                        sym.push(id);
+                    } else {
+                        for j in 0..len {
+                            let id = self.byte_id[p[i + j] as usize];
+                            if id < 0 {
+                                return Err("a byte has no token in the vocabulary".into());
+                            }
+                            sym.push(id);
+                        }
+                    }
+                    i += len;
+                }
+            }
+            if sym.len() == 1 {
+                out.push(sym[0]);
+            } else if !sym.is_empty() {
+                self.merge_symbols(sym, out);
+            }
+            return Ok(());
+        }
+        if p.len() == 1 {
+            let id = self.byte_id[p[0] as usize];
+            if id < 0 {
+                return Err("a byte has no token in the vocabulary".into());
+            }
+            out.push(id);
+            return Ok(());
+        }
+        let mut sym: Vec<i32> = Vec::with_capacity(p.len());
+        for &b in p {
+            let id = self.byte_id[b as usize];
+            if id < 0 {
+                return Err("a byte has no token in the vocabulary".into());
+            }
+            sym.push(id);
+        }
+        self.merge_symbols(sym, out);
         Ok(())
     }
 
     fn encode_plain(&mut self, text: &[u8], out: &mut Vec<i32>) -> Result<(), String> {
-        let ends = pretok_qwen35(text);
+        let ends = match self.pretok {
+            Pretok::Whole => {
+                if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![text.len()]
+                }
+            }
+            Pretok::Inkling2 => pretok_cased_approx(text),
+            Pretok::Qwen35 => pretok_qwen35(text),
+        };
         let mut begin = 0usize;
         for end in ends {
             let piece = &text[begin..end];
@@ -616,6 +792,290 @@ pub fn pretok_qwen35(s: &[u8]) -> Vec<usize> {
     ends
 }
 
+
+// ---- inkling2 cased pre-tokenizer (llama.cpp GPT4O / o200k split) ----
+
+fn cp_mask(cp: u32) -> u8 {
+    let Some(c) = char::from_u32(cp) else { return 0 };
+    if c.is_whitespace() {
+        return 0;
+    }
+    if c.is_numeric() {
+        return 0;
+    }
+    if !c.is_alphabetic() {
+        return 0;
+    }
+    if c.is_lowercase() {
+        2
+    } else if c.is_uppercase() {
+        1
+    } else {
+        3
+    }
+}
+
+fn is_ws(cp: u32) -> bool {
+    char::from_u32(cp).map(|c| c.is_whitespace()).unwrap_or(false)
+}
+
+fn is_num(cp: u32) -> bool {
+    char::from_u32(cp).map(|c| c.is_numeric()).unwrap_or(false)
+}
+
+fn is_letter(cp: u32) -> bool {
+    char::from_u32(cp).map(|c| c.is_alphabetic()).unwrap_or(false)
+}
+
+fn apply_contraction(s: &[u8], end: usize) -> usize {
+    let size = s.len();
+    if end + 1 >= size || s[end] != b'\'' {
+        return end;
+    }
+    let b1 = s[end + 1];
+    if b1 >= 0x80 {
+        return end;
+    }
+    let a = b1 | 0x20;
+    if a == b's' || a == b't' || a == b'm' || a == b'd' {
+        return end + 2;
+    }
+    if end + 2 < size {
+        let b2 = s[end + 2];
+        if b2 < 0x80 {
+            let b = b2 | 0x20;
+            if ((a == b'r' || a == b'v') && b == b'e') || (a == b'l' && b == b'l') {
+                return end + 3;
+            }
+        }
+    }
+    end
+}
+
+fn scan_lower_tail(s: &[u8], mut p: usize) -> usize {
+    let size = s.len();
+    while p < size {
+        let (cp, len) = decode_cp(s, p);
+        if cp < 0x80 {
+            let b = s[p];
+            if b.is_ascii_lowercase() {
+                p += 1;
+                continue;
+            }
+            break;
+        }
+        if cp_mask(cp) & 2 == 0 {
+            break;
+        }
+        p += len;
+    }
+    p
+}
+
+fn scan_upper_lower(s: &[u8], j: usize) -> (usize, usize) {
+    let size = s.len();
+    if j < size && s[j].is_ascii_lowercase() {
+        let mut p = j + 1;
+        while p < size && s[p].is_ascii_lowercase() {
+            p += 1;
+        }
+        let end = if p < size && s[p] >= 0x80 { scan_lower_tail(s, p) } else { p };
+        return (end, j);
+    }
+    let mut p = j;
+    let mut last_both_end = 0usize;
+    while p < size {
+        if s[p].is_ascii_uppercase() {
+            p += 1;
+            continue;
+        }
+        if s[p] < 0x80 {
+            break;
+        }
+        let (cp, len) = decode_cp(s, p);
+        let m = cp_mask(cp);
+        if m & 1 == 0 {
+            break;
+        }
+        p += len;
+        if m & 2 != 0 {
+            last_both_end = p;
+        }
+    }
+    let upper_run_end = p;
+    if p < size {
+        if s[p].is_ascii_lowercase() {
+            let mut q = p + 1;
+            while q < size && s[q].is_ascii_lowercase() {
+                q += 1;
+            }
+            let end = if q < size && s[q] >= 0x80 { scan_lower_tail(s, q) } else { q };
+            return (end, upper_run_end);
+        }
+        if s[p] >= 0x80 {
+            let (cp, len) = decode_cp(s, p);
+            if cp_mask(cp) & 2 != 0 {
+                return (scan_lower_tail(s, p + len), upper_run_end);
+            }
+        }
+    }
+    (last_both_end, upper_run_end)
+}
+
+fn pretok_cased_approx(s: &[u8]) -> Vec<usize> {
+    let size = s.len();
+    let mut ends = Vec::with_capacity(size / 3 + 16);
+    let mut pos = 0usize;
+    let next_digit = |q: usize| -> usize {
+        if q >= size {
+            return 0;
+        }
+        let (cp, len) = decode_cp(s, q);
+        if is_num(cp) { q + len } else { 0 }
+    };
+    while pos < size {
+        let b0 = s[pos];
+        if b0 == b' ' && pos + 1 < size && s[pos + 1].is_ascii_lowercase() {
+            let mut q = pos + 2;
+            while q < size && s[q].is_ascii_lowercase() {
+                q += 1;
+            }
+            if q < size && s[q] >= 0x80 {
+                q = scan_lower_tail(s, q);
+            }
+            pos = apply_contraction(s, q);
+            ends.push(pos);
+            continue;
+        }
+        if b0.is_ascii_lowercase() {
+            let mut q = pos + 1;
+            while q < size && s[q].is_ascii_lowercase() {
+                q += 1;
+            }
+            if q < size && s[q] >= 0x80 {
+                q = scan_lower_tail(s, q);
+            }
+            pos = apply_contraction(s, q);
+            ends.push(pos);
+            continue;
+        }
+        let (cp, clen) = decode_cp(s, pos);
+        // A letter (or mark + letter) run.
+        if (is_letter(cp) || cp_mask(cp) != 0) && !is_num(cp) && !is_ws(cp) {
+            // only letters enter here; punctuation goes below
+        }
+        if is_letter(cp) && !is_num(cp) {
+            let (end, up_end) = scan_upper_lower(s, pos);
+            let end = if end == 0 { up_end } else { end };
+            pos = apply_contraction(s, end);
+            ends.push(pos);
+            continue;
+        }
+        if cp != '\r' as u32 && cp != '\n' as u32 && !is_num(cp) {
+            if pos + clen < size {
+                let nb = s[pos + clen];
+                if nb < 0x80 {
+                    if nb.is_ascii_alphabetic() || (nb >= 0x80) {
+                        let (end, up_end) = scan_upper_lower(s, pos + clen);
+                        let end = if end == 0 && up_end > pos + clen { up_end } else { end };
+                        if end != 0 {
+                            pos = apply_contraction(s, end);
+                            ends.push(pos);
+                            continue;
+                        }
+                    }
+                } else {
+                    let (ncp, _) = decode_cp(s, pos + clen);
+                    if is_letter(ncp) {
+                        let (end, up_end) = scan_upper_lower(s, pos + clen);
+                        let end = if end == 0 && up_end > pos + clen { up_end } else { end };
+                        if end != 0 {
+                            pos = apply_contraction(s, end);
+                            ends.push(pos);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if is_num(cp) {
+            let mut q = pos + clen;
+            let mut run = 1;
+            while run < 3 {
+                let e = next_digit(q);
+                if e == 0 {
+                    break;
+                }
+                q = e;
+                run += 1;
+            }
+            pos = q;
+            ends.push(pos);
+            continue;
+        }
+        // ' '?[^\s\p{L}\p{N}]+[\r\n/]*
+        let start_q = if cp == ' ' as u32 {
+            if pos + clen < size {
+                let (nc, nl) = decode_cp(s, pos + clen);
+                if !is_ws(nc) && !is_letter(nc) && !is_num(nc) { Some(pos + clen + nl) } else { None }
+            } else {
+                None
+            }
+        } else if !is_ws(cp) && !is_letter(cp) && !is_num(cp) {
+            Some(pos + clen)
+        } else {
+            None
+        };
+        if let Some(mut q) = start_q {
+            while q < size {
+                let (c, l) = decode_cp(s, q);
+                if is_ws(c) || is_letter(c) || is_num(c) {
+                    break;
+                }
+                q += l;
+            }
+            while q < size && (s[q] == b'\r' || s[q] == b'\n' || s[q] == b'/') {
+                q += 1;
+            }
+            pos = q;
+            ends.push(pos);
+            continue;
+        }
+        if is_ws(cp) {
+            let mut ws_pos = pos;
+            let mut prev_ws_pos = pos;
+            let mut last_end_rn = 0usize;
+            let mut num_ws = 0usize;
+            while ws_pos < size {
+                let (wcp, wlen) = decode_cp(s, ws_pos);
+                if !is_ws(wcp) {
+                    break;
+                }
+                prev_ws_pos = ws_pos;
+                ws_pos += wlen;
+                if wcp == '\r' as u32 || wcp == '\n' as u32 {
+                    last_end_rn = ws_pos;
+                }
+                num_ws += 1;
+            }
+            if last_end_rn > 0 {
+                pos = last_end_rn;
+            } else if ws_pos == size {
+                pos = ws_pos;
+            } else if num_ws > 1 {
+                pos = prev_ws_pos;
+            } else {
+                pos = pos + clen;
+            }
+            ends.push(pos);
+            continue;
+        }
+        pos += clen;
+        ends.push(pos);
+    }
+    ends
+}
+
 // ---- output assembly ----
 
 use crate::TokenEvent;
@@ -706,3 +1166,4 @@ impl OutputAssembler {
         &self.text
     }
 }
+
