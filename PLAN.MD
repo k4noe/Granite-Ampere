@@ -1,6 +1,6 @@
 # Granite-Basalt — Plan & Checklist
 
-Status: **Plan A MVP + Phase A2 Rust TUI implemented** (2026-12-20). Rusting engine phases R0/R1/R2/R3 complete; **next: R4** (`.basalt` weight provider for Qwen4-Exp). Engine generation currently bridges to reference `basalt.exe` through `basalt-runtime`; old Plan B is merged into R2–R7 below.
+Status: **Plan A MVP + Phase A2 Rust TUI implemented** (2026-12-20). Rusting engine phases R0/R1/R2/R3/R4 complete; **next: R5** (CUDA/NVRTC kernels for Qwen4-Exp). Engine generation currently bridges to reference `basalt.exe` through `basalt-runtime`; old Plan B is merged into R2–R7 below.
 
 ## PLAN A — Granite-Basalt TUI + `basalt.exe --ui`
 
