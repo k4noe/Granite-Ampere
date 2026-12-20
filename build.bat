@@ -70,7 +70,22 @@ if errorlevel 1 (
 if exist "%ROOT%tui\granite_basalt_tui.py" (
   if not exist "%ROOT%bin\tui" mkdir "%ROOT%bin\tui"
   copy /Y "%ROOT%tui\granite_basalt_tui.py" "%ROOT%bin\tui\granite_basalt_tui.py" >nul
-  echo [build] TUI bundled: bin\tui\granite_basalt_tui.py
+  echo [build] Python TUI fallback bundled: bin\tui\granite_basalt_tui.py
+)
+where cargo >nul 2>nul
+if not errorlevel 1 (
+  if exist "%ROOT%Rusting\Cargo.toml" (
+    echo [build] building Rust TUI - Phase A2...
+    pushd "%ROOT%Rusting"
+    cargo build --release -p granite-basalt-tui
+    if errorlevel 1 (
+      echo [build] warning: Rust TUI build failed; Python TUI fallback will be used
+    ) else (
+      copy /Y "target\release\granite-basalt-tui.exe" "%ROOT%bin\granite-basalt-tui.exe" >nul
+      echo [build] Rust TUI bundled: bin\granite-basalt-tui.exe
+    )
+    popd
+  )
 )
 
 echo [build] done. Binaries:

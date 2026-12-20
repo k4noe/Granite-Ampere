@@ -2,6 +2,8 @@ build*/
 /bin/
 pack/
 logs/
+Rusting/target/
+Rusting/.claude/
 *.log
 *.nsys-rep
 *.ncu-rep

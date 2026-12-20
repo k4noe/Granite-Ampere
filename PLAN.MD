@@ -1,6 +1,6 @@
 # Granite-Basalt — Plan & Checklist
 
-Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) and Plan B remain pending.
+Status: **Plan A MVP + Phase A2 Rust TUI implemented** (2026-12-20). Rusting engine phases R0/R1/R2/R3 complete; **next: R4** (`.basalt` weight provider for Qwen4-Exp). Engine generation currently bridges to reference `basalt.exe` through `basalt-runtime`; old Plan B is merged into R2–R7 below.
 
 ## PLAN A — Granite-Basalt TUI + `basalt.exe --ui`
 
@@ -32,7 +32,7 @@ Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) an
 - [x] Add `ui.cpp` to CMake `basalt` target
 - [x] Rebuild `basalt.exe` and sync to `C:\AI\Inference_engine\Basalt_ampere\bin`
 - [x] Sync `tui/` to `C:\AI\Inference_engine\Basalt_ampere\tui`
-- [ ] Add Rust binary packaging/build integration (Phase A2)
+- [x] Add Rust binary packaging/build integration (done in Phase A2 below: `build.bat` builds `granite-basalt-tui.exe` into `bin/`)
 
 #### TUI (Phase A MVP — Python stdlib fallback)
 - [x] ANSI full-screen TUI using Python stdlib only (Rust toolchain missing and rustup/crates network unavailable in this environment; see Notes)
@@ -54,7 +54,7 @@ Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) an
 - [x] Skills discovery + `/skills` + `skill` tool
 - [x] Image attachment `/image <path>` and `/image clear`, MIME detection, base64 data URI
 - [x] Commands: `/help`, `/models`, `/model`, `/provider`, `/theme`, `/think`, `/max-tokens`, `/image`, `/copy`, `/copy-fence`, `/skills`, `/new`, `/clear`, `/quit`
-- [x] Session history saved locally (`%APPDATA%\granite-basalt\sessions\last.json` / config dir) and restored on next launch (`--fresh` to skip)
+- [x] Session history saved locally (`%APPDATA%\granite-basalt\sessions\last.json` / config dir) and restored on next launch (`--fresh` to skip) — **superseded by Follow-up 4: every launch now starts clean, no session restore**
 - [x] Graceful cleanup: restore terminal, stop spawned model server
 - [x] `basalt.exe --ui --version` / `--help` verified through installed runtime
 - [x] Headless integration test: local `.basalt` launch → server ready (22s) → streaming chat "OK" → shutdown
@@ -72,7 +72,7 @@ Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) an
 
 ### Known limitations / Phase A follow-ups
 - `basalt.exe serve MODEL --ui` not added yet; use `basalt.exe --ui` then `/models` (or `basalt.exe --ui MODEL.basalt` to auto-launch).
-- TUI is currently Python stdlib fallback; port to Rust (Phase A2) once toolchain/crates are available.
+- ~~TUI is currently Python stdlib fallback; port to Rust (Phase A2) once toolchain/crates are available.~~ **Done in Phase A2 (2026-12-20): Rust `granite-basalt-tui` is preferred; Python TUI is fallback.**
 - Online providers were validated with a local mock SSE server because `static.rust-lang.org` / external HTTPS is unreachable in this environment; websearch/webfetch likewise implemented but not live-tested.
 - Images require a vision-capable model (e.g. Qwen4 with `--vision dynamic`); attachment path only (no clipboard image paste yet).
 
@@ -116,24 +116,128 @@ Status: **Plan A Phase A MVP implemented** (2026-12-19). Rust port (Phase A2) an
 - [x] Mouse reporting (SGR + X10) with Windows VT input: left-click tabs/`+`/chips/input cells (click-to-place cursor across wrapped and multi-line text), wheel scroll, right-click context menu (Paste/Clear input/Copy last answer/Close; chip: Open/View, Remove, Close) - right-click never auto-pastes
 - [x] Verified with headless TUI tests: fresh launch ignores/clears last.json, in-memory memory closed on shutdown, placeholder/typed lines identical across blink phases, chip creation/render/click/view/expand/submit, cursor click mapping (single/wrapped lines), right-click menu + Paste action, tab plus/switch/clean state, VT mouse/key parsing; TUI subprocess startup renders tab bar and enables mouse mode
 
-### Phase A2 — Rust port (after toolchain/crates available)
-- [ ] Port TUI to Rust (Ratatui/Crossterm or selected OpenCode Rust UI crates) with same command/behavior
-- [ ] Build script integration (`cargo build --release`, copy `granite-basalt-tui.exe` to `bin/`)
-- [ ] `basalt.exe --ui` prefers Rust binary then Python fallback
+### Phase A2 - Rust port (done 2026-12-20)
+- [x] Port TUI to Rust (`Rusting/crates/granite-basalt-tui`, Ratatui 0.30 / Crossterm 0.29)
+  - [x] Config compatibility (`%APPDATA%/granite-basalt/config.json`, 5 themes, providers, pricing, reasoning, max tokens, permissions, agent)
+  - [x] Fullscreen transcript/input/status UI, slash-command suggestions, multi-line input, history, tabs (`Ctrl+T`, `Ctrl+1..9`), scrolling
+  - [x] OpenAI-compatible streaming SSE chat, reasoning display, live token/speed/cost metrics, cancel with `Ctrl+C`
+  - [x] Model picker: local Basalt `/health` auto-detect, provider `/models`, recursive `.basalt` browser, local server launch on free port 8080–8119 with Qwen4 tuned args and generic fallback, log capture, `taskkill` cleanup
+  - [x] Agent tool loop with Build/Plan/Ask agents, four permission modes + y/n permission modal, tools: read, write, edit, patch, glob, grep, bash/shell, webfetch, websearch, skill
+  - [x] Skills discovery (`SKILL.md` under `.granite-basalt`, `.granite`, `.claude`, `.opencode`, config dirs), `/skills`, `/skill`, skill modal/viewer
+  - [x] Commands: `/help`, `/models`, `/model`, `/agents`, `/connect`, `/permissions`, `/cd`, `/provider`, `/theme`, `/think`, `/max-tokens`, `/image`, `/skills`, `/skill`, `/copy`, `/copy-fence`, `/new`, `/clear`, `/compact`, `/memory`, `/context`, `/init`, `/review`, `/stats`, `/settings`, `/quit`
+  - [x] Image attachment via `/image PATH` → OpenAI `image_url` data URI; clipboard text paste (`Ctrl+V`), copy answer (`Ctrl+Y`)
+  - [x] CLI compatibility (`model_path`, `--theme`, `--base-url`, `--api-key`, `--model`, `--engine`, `--fresh`, `--version`, `--help`)
+  - [x] Session-scoped memory/search (`/memory`, `/context`), compaction (`/compact`)
+  - [x] Limitation: mouse clicks/right-click menus and clipboard-image paste remain Python-TUI-only; keyboard interaction and all core commands/tools are implemented in Rust
+  - [ ] Optional future parity polish: mouse reporting/clickable tabs/chips, clipboard image paste (single checklist item; moved here from the old duplicate R8 section)
+- [x] Build script integration (`Rusting/scripts/build_tui.bat` and root `build.bat`: `cargo build --release -p granite-basalt-tui`, copy `granite-basalt-tui.exe` to `bin/`)
+- [x] `basalt.exe --ui` prefers Rust binary (`bin/granite-basalt-tui.exe` / beside `basalt.exe` / dev `target/{release,debug}`) then Python fallback; verified `bin\basalt.exe --ui --version` → `Granite-Basalt 0.1.0` and `bin\basalt.exe --ui --help` through the Rust TUI
+- [x] Rust `basalt-rust --ui` also prefers the Rust TUI binary then Python fallback
+- [x] Rebuilt `bin/basalt.exe` and copied release `bin/granite-basalt-tui.exe` (3.46 MB)
+- [x] Verified `build.bat 86 all` builds and bundles the Rust TUI; `cargo test --workspace` passes; synced installed `C:\AI\Inference_engine\Basalt_ampere\bin` (basalt.exe + granite-basalt-tui.exe)
 
-## PLAN B — Engine / server to Rust (later, phased)
+## PLAN B — Engine / server to Rust (merged into Phase R2–R7)
 
-Recommendation: **hybrid Rust host + CUDA C++ engine**, not a full CUDA rewrite now.
+**Status: merged, not tracked separately.** The earlier B0–B6 checklist is folded into the Rusting port phases below to avoid duplicate/clashing plans:
 
-- [ ] B0 Audit `/v1` API, SSE, tools, vision, model lifecycle, engine `--serve` protocol, golden fixtures
-- [ ] B1 `granite-serve` Rust single-model OpenAI-compatible server + engine child manager
-- [ ] B2 Switch `basalt.exe serve` wrapper to Rust server
-- [ ] B3 Port Python server features (auth, alias, vision, tools, slots, prompts, monitoring)
-- [ ] B4 Optional in-process IPC / C ABI to CUDA engine
-- [ ] B5 Merge `--ui` into Rust binary
-- [ ] B6 Evaluate moving light C++ host helpers/tokenizer to Rust; keep CUDA kernels in C++/CUDA
+- B0 audit → Phase R2/R3/R6 parity fixtures & protocol audit
+- B1 `granite-serve` Rust server + engine child manager → Phase R6
+- B2 switch `basalt.exe serve` wrapper → Phase R6
+- B3 Python server features → Phase R6
+- B4 in-process IPC/C ABI → optional backend path in Phase R2/R5
+- B5 merge `--ui` into Rust binary → **done as Phase A2** (Rust TUI preferred by `basalt.exe --ui` and `basalt-rust --ui`, Python fallback kept)
+- B6 host helpers/tokenizer in Rust → Phase R3
+
+## Rusting port — realistic phases (2026-12-20)
+
+Scope decision: UI is now the **Phase A2 Rust TUI** (`granite-basalt-tui`, Ratatui/Crossterm) with the bundled Python TUI as fallback; skills/tools are implemented in Rust and remain compatible with bundled Python server assets. The Rust port focuses on the engine host, session runtime and inference path. Old Plan B checkboxes are merged into R2–R7.
+
+### Phase R0 — Rust CLI, GPU plan, engine bridge, bundled UI (done)
+- [x] Port `basalt.exe` top-level dispatch (`--version`, `--list-flags`, `--help`, `serve`, `ui`, generation)
+- [x] Port common flags, per-model adapters, model registry, `--gpu-plan`, logging format and exit codes
+- [x] Embed reference `help.txt` and `flags.txt`
+- [x] Add `BASALT_CPP_ENGINE` / sibling / ancestor discovery for the reference `basalt.exe`
+- [x] Forward generation/session argv unchanged to the reference engine (interim CUDA/SM86 runtime bridge)
+- [x] Keep native Rust CLI path available through `BASALT_RUST_NATIVE_CLI_ONLY=1`
+- [x] Copy TUI + server assets into `Rusting/tui`, `Rusting/serve`, `Rusting/data`
+- [x] Add development-tree root fallback so `basalt-rust serve` finds the tree with `.venv` and `serve/server.py`
+- [x] Add development-tree fallback so `basalt-rust --ui` finds the bundled `granite_basalt_tui.py`
+- [x] Verify `--version`, `--list-flags`, `--help`, `--gpu-plan`, `serve -x`, `--ui --help`, and real model startup through the Rust binary
+
+### Phase R1 — Bridge and UI integration hardening (done 2026-12-20)
+- [x] Detect and reject accidental self-bridge (`BASALT_CPP_ENGINE` or discovered file resolving to `basalt-rust` itself)
+- [x] Add `BASALT_RUST_NO_BRIDGE=1` opt-out for testing the native Rust CLI path
+- [x] Preserve stdio, environment, current directory and exit code when launching the reference engine
+- [x] Verify bundled UI answers `--help` (exit 0, 18 lines) / `--version` (`Granite-Basalt 0.1.0`)
+- [x] Verify bundled server starts over the Rust `serve` path and reports the expected server errors (`serve -x` → `[server] error: --config: unexpected '-x'`, exit 2)
+- [x] Verify self-bridge guard with `BASALT_CPP_ENGINE=<basalt-rust.exe>` falls back to native path without recursion
+- [x] Verify `BASALT_RUST_NO_BRIDGE=1` uses the native Rust CLI path
+- [x] Run `cargo test --workspace` (all tests pass)
+- [x] Document the temporary bridge clearly in the Rusting tree (`Rusting/README.md`)
+
+### Phase R2 — Native Rust runtime crate scaffold (done 2026-12-20)
+- [x] Add `basalt-runtime` crate with `EngineSession`, `SessionConfig`, `TokenEvent`, `EngineError`
+  - `EngineSession<B: EngineBackend>` owns lifecycle (new → prefill → decode_step → logits → shutdown/drop), validates config, enforces prefill-before-decode, caches logits
+  - `SessionConfig`: model/tokens/max_new/max_context/greedy/seed/top_k/top_p/temperature/stop_eos/eos_ids/diag_logits/extra_args with validation and `to_cli_args()`
+  - `TokenEvent`: `Token { id }` / `Done { generated, reason }`
+  - `EngineError`: InvalidConfig/NotFound/Lifecycle/Backend/Io/Unsupported
+- [x] Define backend trait `EngineBackend`: `load_model`, `create_session`, `prefill`, `decode_step`, `logits`, `shutdown`
+- [x] Implement `ReferenceBackend` subprocess backend behind the trait (`basalt.exe` discovery, `--model/--tokens/...` arg building, `T <id>`/`DONE` output parsing, logits temp-file read, error tail propagation)
+- [x] Add structured session config conversion from CLI `Options` (`basalt-cli/src/runtime_config.rs`, includes core sampling/session fields and mapped GPU/KV/spec/cache/rope/route flags)
+- [x] Add Rust integration tests for session lifecycle and error propagation (`crates/basalt-runtime/tests/lifecycle.rs`: lifecycle order/events/caching, invalid config, load/create/prefill/logits errors, reference backend missing model/engine, config arg round-trip)
+- [x] Verify `cargo test -p basalt-runtime -p basalt-cli`: runtime 2 unit + 4 integration tests pass; CLI conversion test + 13 e2e tests pass
+- [x] Wire `basalt-runtime` into workspace and `basalt-cli` dependencies
+
+### Phase R3 — Tokenizer, sampling and output assembly in Rust (done 2026-12-20)
+- [x] Read tokenizer metadata/files from `.basalt` sections (`Tokenizer::from_pack` reads `tokenizer/vocab.json`, `tokenizer/merges.txt`, `tokenizer/token_type.json`)
+- [x] Implement Qwen tokenizer pre-tokenization/merging needed by Qwen4 packs
+  - byte-level BPE (byte alphabet unspell, merge rank table, special type 3/4 literals, plain spans/cuts, piece memo, optional ignore_merges)
+  - exact `qwen35` pre-tokenizer port + generated Unicode category range table from C++ `unicode_flags.cpp`
+  - `decode` / `decode_bytes` / `token_bytes` / `is_special`
+- [x] Port greedy + sampler parameters (`--seed`, `--top-k`, `--top-p`, `--temperature`, `--stop-eos`, `--eos-ids`)
+  - `SamplerParams`/`Sampler::from_session_config`, greedy argmax (lowest id tie), top-k selection order (`logit desc, id asc`), pre-temperature top-p cut, min_p, temperature stage, Philox 4x32-10 uniform + deterministic draw counter, `--stop-eos`/`--eos-ids` stop checking
+- [x] Emit token events and decode text for CLI/server consumers (`OutputAssembler`, `TextChunk` with `TokenEvent`, incremental UTF-8 deltas, stop/`Done(generated, reason)` events, `finish`)
+- [x] Add fixtures and parity tests against reference tokenization/sampling
+  - `tests/data/tokenizer_synthetic.json` (Python synthetic BPE fixture, 22 encode/round-trip cases)
+  - `tests/data/tokenizer_qwen4_real_cases.json` (28 real Qwen4 pack cases verified against `tools/tokenizer.py` with `.venv`)
+  - Philox reference vectors and sampler sequences for 3 parameter sets
+- [x] Verify `cargo test -p basalt-runtime`: 4 unit + 4 lifecycle + 3 tokenizer/sampler integration tests pass (including real Qwen4 pack tokenizer parity)
+
+### Phase R4 — `.basalt` weight provider for Qwen4-Exp (next)
+- [ ] Map `gguf`, `dense`, `dense.index`, `dense_i8`, `hc_fp8`, `experts`/`experts.layout`, `mtp`, `dflash2` into one typed Rust weight view
+- [ ] Implement exact row-int8, FP8-row and NVFP4 expert-tail decoding in Rust
+- [ ] Add a weight-view validation test over the real Qwen4 pack
+- [ ] Add a CPU reference forward path for a small synthetic Qwen4 fixture
+
+### Phase R5 — CUDA/NVRTC kernels for Qwen4-Exp
+- [ ] Add CUDA dynamic loader and NVRTC kernel compilation/cache for SM86
+- [ ] Port matvec/GEMM, RMSNorm, RoPE/M-RoPE, QSA indexer/attention, GDN, hyper-connections, PLE and MoE kernels
+- [ ] Add expert residency cache (VRAM/RAM/SSD tiers) with bounded memory and prefetch
+- [ ] Validate logits/token parity against `basalt.exe` on the real Qwen4 pack
+- [ ] Route generation through the native Rust backend and remove the subprocess bridge for Qwen4
+
+### Phase R6 — Rust session/serve runtime
+- [ ] Implement the engine stdin/stdout serve protocol in Rust
+- [ ] Support slot batching, prompt cache, conversation cache and LoRA/control-vector flags as documented
+- [ ] Switch the bundled `serve` server to use the Rust engine binary for Qwen4
+- [ ] Add end-to-end streaming chat test through TUI → server → Rust engine
+
+### Phase R7 — Remaining model packages
+- [ ] Port Gemma 4 package and kernels; validate with real pack
+- [ ] Port Inkling 2 Mini package and kernels; validate with real pack
+- [ ] Port GLM-5.3-Flash, ERNIE-5.5, DeepSeek-V4.1, Hy4-flash and Qwen3.5 packages independently
+
+### Phase R8 — Native Rust TUI (merged into Phase A2)
+
+No separate checklist: delivered under **Phase A2** above (`granite-basalt-tui` crate, build integration, `--ui` preference, Python fallback). Optional parity polish is tracked once in Phase A2.
 
 ## Notes / decisions log
+
+- 2026-12-20: Rusting port status: CLI/dispatch/adapter/GPU-plan parity complete; generation currently bridges to reference `basalt.exe` for CUDA/SM86 kernels. **Update (same day): Phase A2 delivered Rust TUI `granite-basalt-tui`, preferred by `basalt.exe --ui` / `basalt-rust --ui`, Python TUI remains fallback.** Plan B merged into R2–R7; no separate B checklist.
+- 2026-12-20: Root fallback added for dev-tree `serve`/`ui` so `Rusting/target/<profile>/basalt-rust.exe` finds the bundled assets without installing into `bin/`.
+- 2026-12-20: PLAN.MD consolidated to remove duplicate/clashing plans: Plan B folded into Rusting R2–R7; duplicate Phase R8 folded into completed Phase A2; stale "Phase A2 pending"/"Python-only TUI"/session-restore items annotated as superseded.
+- 2026-12-20: **Phase R2 complete:** `basalt-runtime` crate added with `EngineSession`/`SessionConfig`/`TokenEvent`/`EngineError`/`EngineBackend`, `ReferenceBackend` subprocess backend and `Options -> SessionConfig` conversion in `basalt-cli`; all runtime/cli tests pass.
+- 2026-12-20: **Phase R3 complete:** `basalt-runtime::tokenizer` (`.basalt` section loader, byte-level BPE, exact qwen35 pretokenizer + Unicode ranges, `OutputAssembler`) and `sampler` (greedy, seed/top-k/top-p/temperature, Philox 4x32-10, stop ids); parity fixtures pass against Python reference on synthetic vocabulary and real Qwen4-35B-A3B pack. Next phase: R4.
 
 - 2026-12-19: Rust toolchain (`stable-x86_64-pc-windows-msvc`) was incomplete (missing manifest); `rustup` reinstall cannot download `static.rust-lang.org` from this environment (timeout). Cargo registry cache is empty. Therefore Phase A MVP is implemented in **Python stdlib only** as a working fallback, structured to port to Rust later (Phase A2) without changing CLI/behavior.
 - Local `.basalt` browser filters strictly to `.basalt` extension (case-insensitive).

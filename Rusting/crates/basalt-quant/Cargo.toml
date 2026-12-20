@@ -1,0 +1,9 @@
+[package]
+name = "basalt-quant"
+description = "Dequantisation of the block formats the .basalt packs store: NVFP4, MXFP4, MXFP8, F8_E4M3, Q8_0, IQ4_NL and the k-quants. CPU reference; the CUDA kernels mirror these rules."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

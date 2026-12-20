@@ -31,8 +31,31 @@ int ui_subcommand(int argc, char** argv) {
     }
     const size_t cut = exe.find_last_of("/\\");
     const std::string exe_dir = cut == std::string::npos ? std::string() : exe.substr(0, cut);
-    std::string script;
+    // Phase A2: the Rust TUI binary is preferred when present beside the engine / in bin, then the Python fallback.
+    std::string rust_tui;
     uint64_t size = 0;
+    for (const std::string& candidate : {
+             exe_dir + "/granite-basalt-tui.exe",
+             exe_dir + "/tui/granite-basalt-tui.exe",
+             root + "/bin/granite-basalt-tui.exe",
+             root + "/granite-basalt-tui.exe",
+             root + "/target/release/granite-basalt-tui.exe",
+             root + "/Rusting/target/release/granite-basalt-tui.exe",
+             root + "/Rusting/target/debug/granite-basalt-tui.exe"}) {
+        if (basalt::platform::file_size(candidate, size)) {
+            rust_tui = candidate;
+            break;
+        }
+    }
+    if (!rust_tui.empty()) {
+        basalt::platform::set_env("GRANITE_BASALT_ENGINE", exe);
+        std::vector<std::string> args = {rust_tui};
+        args.insert(args.end(), extra.begin(), extra.end());
+        basalt::platform::exec_replacing(args);
+        basalt::log::error("basalt --ui", "cannot run %s: %s", rust_tui.c_str(), std::strerror(errno));
+        return 1;
+    }
+    std::string script;
     for (const std::string& candidate : {
              exe_dir + "/tui/granite_basalt_tui.py",       // bundled beside the binaries (build scripts copy it here)
              root + "/tui/granite_basalt_tui.py",          // repository / install root layout
@@ -43,7 +66,7 @@ int ui_subcommand(int argc, char** argv) {
         }
     }
     if (script.empty()) {
-        basalt::log::error("basalt --ui", "Granite-Basalt TUI not found (looked for tui/granite_basalt_tui.py beside basalt.exe and under %s)", root.c_str());
+        basalt::log::error("basalt --ui", "Granite-Basalt TUI not found (looked for granite-basalt-tui.exe / tui/granite_basalt_tui.py beside basalt.exe and under %s)", root.c_str());
         return 1;
     }
     std::string python = basalt::platform::python_interpreter(root);

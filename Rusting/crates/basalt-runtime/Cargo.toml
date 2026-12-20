@@ -1,0 +1,11 @@
+[package]
+name = "basalt-runtime"
+description = "Rust inference runtime API: session configuration, backend trait, reference engine subprocess backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+basalt-container.workspace = true
+serde_json.workspace = true
