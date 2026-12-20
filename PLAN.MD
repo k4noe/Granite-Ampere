@@ -1,6 +1,6 @@
 # Granite-Basalt — Plan & Checklist
 
-Status: **Plan A MVP + Phase A2 Rust TUI implemented** (2026-12-20). Rusting engine phases R0/R1/R2/R3/R4 complete; **next: R5** (CUDA/NVRTC kernels for Qwen4-Exp). Engine generation currently bridges to reference `basalt.exe` through `basalt-runtime`; old Plan B is merged into R2–R7 below.
+Status: **Plan A MVP + Phase A2 Rust TUI implemented** (2026-12-20). Rusting engine phases R0/R1/R2/R3/R4/R5 complete; **next: R6** (Rust session/serve runtime). Qwen4-Exp generation now runs natively through the Rust SM86 CUDA engine (`basalt-cuda` + `basalt-model-qwen4exp::cuda`); only `--serve` (R6 protocol) and other model packages (R7) still forward to reference `basalt.exe`. Old Plan B is merged into R2–R7 below.
 
 ## PLAN A — Granite-Basalt TUI + `basalt.exe --ui`
 
@@ -218,12 +218,22 @@ Scope decision: UI is now the **Phase A2 Rust TUI** (`granite-basalt-tui`, Ratat
   - `basalt-model-qwen4exp::reference`: generic FP32 single-token forward with hyper-connections, GDN recurrence/convolution/norms, QSA partial NEOX RoPE/GQA/output gate, MoE routing + SwiGLU routed/shared experts, PLE n-gram gather/norms/gate/conv/history, final read and output head; QSA indexer selection is exact while context is below the identity selection width and returns an explicit error beyond it
   - `crates/basalt-model-qwen4exp/tests/reference_forward.rs`: tiny 4-layer (3 GDN + 1 QSA), 4-stream, 4-expert top-2 + shared, PLE-on-layer-1 fixture; checks finite logits, determinism, causal prefix independence, history dependence, state/cache growth and n-gram cut rules
 
-### Phase R5 — CUDA/NVRTC kernels for Qwen4-Exp
-- [ ] Add CUDA dynamic loader and NVRTC kernel compilation/cache for SM86
-- [ ] Port matvec/GEMM, RMSNorm, RoPE/M-RoPE, QSA indexer/attention, GDN, hyper-connections, PLE and MoE kernels
-- [ ] Add expert residency cache (VRAM/RAM/SSD tiers) with bounded memory and prefetch
-- [ ] Validate logits/token parity against `basalt.exe` on the real Qwen4 pack
-- [ ] Route generation through the native Rust backend and remove the subprocess bridge for Qwen4
+### Phase R5 - CUDA/NVRTC kernels for Qwen4-Exp (done 2026-12-20)
+- [x] Add CUDA dynamic loader and NVRTC kernel compilation/cache for SM86
+  - new `basalt-cuda` crate: loads `nvcuda.dll` + toolkit `nvrtc64_*.dll`/`nvrtc-builtins*.dll` dynamically at run time (no CUDA import-library link), compiles kernel source to PTX with `--gpu-architecture=compute_86`, caches PTX by source/arch/options hash under `%TEMP%/granite-ampere-rusting/nvrtc`, loads modules through the driver API (`cuModuleLoadDataEx`/`cuLaunchKernel`), and exposes RAII device buffers; tested with an NVRTC compile/launch/cache test
+  - selects NVRTC from `BASALT_NVRTC_DLL`, `CUDA_PATH`, or the default NVIDIA toolkit directory; device from `BASALT_CUDA_DEVICE` (default 0)
+- [x] Port matvec/GEMM, RMSNorm, RoPE/M-RoPE, QSA indexer/attention, GDN, hyper-connections, PLE and MoE kernels
+  - `basalt-model-qwen4exp/src/cuda/qwen4_kernels.cu`: `matvec_i8`, `matvec_fp8`, `matvec_bf16`, `matvec_f32`, `matvec_nvfp4` (expert gate/up/down from compressed blobs + FP32 tail), `rms_norm_weighted`, `l2_norm_rows`, `rope_neox_rows` (partial NEOX text I-MRoPE plus optional `[cells][3]` M-RoPE table), `kv_append`, `qsa_attention` (GQA + selectable cell ids + sigmoid output gate), `qsa_index_scores`, `gdn_conv`, `gdn_step` (delta rule + gated RMSNorm), `hc_mix`, `hc_write`, `ple_gate_norm`, `ple_conv`; router softmax/top-k/renorm and expert combine are host-side (small per token)
+  - `cuda::Qwen4CudaEngine` keeps dense weights on the GPU in compressed forms (`dense_i8` 1.3 GiB, `hc_fp8` 337 MiB, small dense pool, `head_i8` 486 MiB); GGUF token embedding and PLE rows are decoded on the CPU per token so the 11.5 GiB PLE table stays out of VRAM; QSA K/V caches and GDN state/conv history live on the GPU
+  - ported as single-token decode kernels (batched/prefill GEMM, multimodal vision M-RoPE wiring and speculative decoding are not yet wired; token-by-token prompt processing is used)
+- [x] Add expert residency cache (VRAM/RAM/SSD tiers) with bounded memory and prefetch
+  - `ExpertCache` in `cuda/engine.rs`: bounded VRAM slot pool (LRU eviction, slot stride aligned to 256 B, budget `BASALT_RUST_EXPERT_VRAM_MB` default 3072 MiB, clamped to free VRAM minus reserve), bounded RAM tier (`BASALT_RUST_EXPERT_RAM_MB` default 1024 MiB), SSD/mmap fallback for misses, and per-layer `prefetch` warming the routed experts into VRAM before projection
+- [x] Validate logits/token parity against `basalt.exe` on the real Qwen4 pack
+  - greedy token parity vs `basalt.exe` on `Qwen4-35B-A3B-NVFP4.basalt`: prompt `1` -> token `198`; prompt `1,2` -> token `16`; prompt `1,2,3` `--max-new 4` -> `4 5 6 363`; routing ids of the first layers match the reference routing dump after the FP8-row scale fix
+  - layer-by-layer FP32 parity of CUDA vs the R4 CPU reference over real pack layers 0-3 (GDN, PLE, MoE, QSA): max absolute residual difference `1e-6`; ignored tests `cuda_engine`, `cuda_cpu_parity`, `cuda_reference_parity` cover these on a machine with the pack/GPU
+- [x] Route generation through the native Rust backend and remove the subprocess bridge for Qwen4
+  - `basalt-cli/src/native_qwen4.rs` runs `basalt-rust --model <qwen4 pack> ... --tokens ...` directly through `Qwen4CudaEngine` (prompt tokens, greedy/sampled selection from R3 sampler, `--stop-eos`/`--eos-ids`, `--diag-logits`, `--dump-residual`, qwen4-style `prompt`/`output` report) instead of launching `basalt.exe`
+  - Qwen4 native generation is the default path; `BASALT_RUST_NO_NATIVE_QWEN4=1` remains an explicit A/B escape hatch. `--serve` stays on the reference bridge until the R6 stdin/stdout serve protocol is implemented; non-Qwen4 packages still bridge until R7
 
 ### Phase R6 — Rust session/serve runtime
 - [ ] Implement the engine stdin/stdout serve protocol in Rust
@@ -247,7 +257,8 @@ No separate checklist: delivered under **Phase A2** above (`granite-basalt-tui` 
 - 2026-12-20: PLAN.MD consolidated to remove duplicate/clashing plans: Plan B folded into Rusting R2–R7; duplicate Phase R8 folded into completed Phase A2; stale "Phase A2 pending"/"Python-only TUI"/session-restore items annotated as superseded.
 - 2026-12-20: **Phase R2 complete:** `basalt-runtime` crate added with `EngineSession`/`SessionConfig`/`TokenEvent`/`EngineError`/`EngineBackend`, `ReferenceBackend` subprocess backend and `Options -> SessionConfig` conversion in `basalt-cli`; all runtime/cli tests pass.
 - 2026-12-20: **Phase R3 complete:** `basalt-runtime::tokenizer` (`.basalt` section loader, byte-level BPE, exact qwen35 pretokenizer + Unicode ranges, `OutputAssembler`) and `sampler` (greedy, seed/top-k/top-p/temperature, Philox 4x32-10, stop ids); parity fixtures pass against Python reference on synthetic vocabulary and real Qwen4-35B-A3B pack.
-- 2026-12-20: **Phase R4 complete:** `basalt-model-qwen4exp::provider::PackWeights` typed view over gguf/dense/dense.index/dense_i8/hc_fp8/experts/mtp/dflash2 with exact row-int8, FP8-row and NVFP4 expert-tail decoding (fixed `decode_nvfp4_blob` gate/up block count in `basalt-quant`); real Qwen4 pack validation passes; `reference` CPU forward covers GDN/QSA/hyper-connections/PLE/MoE on a tiny synthetic fixture with determinism/state tests. Next phase: R5.
+- 2026-12-20: **Phase R4 complete:** `basalt-model-qwen4exp::provider::PackWeights` typed view over gguf/dense/dense.index/dense_i8/hc_fp8/experts/mtp/dflash2 with exact row-int8, FP8-row and NVFP4 expert-tail decoding (fixed `decode_nvfp4_blob` gate/up block count in `basalt-quant`); real Qwen4 pack validation passes; `reference` CPU forward covers GDN/QSA/hyper-connections/PLE/MoE on a tiny synthetic fixture with determinism/state tests.
+- 2026-12-20: **Phase R5 complete:** `basalt-cuda` dynamic CUDA/NVRTC loader + PTX cache; `basalt-model-qwen4exp::cuda` SM86 kernels and `Qwen4CudaEngine` with compressed dense weights on GPU, GPU GDN/QSA/PLE/attention state and bounded VRAM/RAM/SSD expert cache; fixed E4M3 scaling in the FP8-row kernel and the CPU reference's stale-residual PLE input; real pack greedy tokens match `basalt.exe` (`1 -> 198`, `1,2 -> 16`, `1,2,3 --max-new 4 -> 4 5 6 363`) and CUDA vs CPU reference layer-0..3 residual parity is `1e-6`; `basalt-rust` routes Qwen4 generation through the native engine. Next phase: R6 (serve protocol/session runtime; `--serve` still bridges).
 
 - 2026-12-19: Rust toolchain (`stable-x86_64-pc-windows-msvc`) was incomplete (missing manifest); `rustup` reinstall cannot download `static.rust-lang.org` from this environment (timeout). Cargo registry cache is empty. Therefore Phase A MVP is implemented in **Python stdlib only** as a working fallback, structured to port to Rust later (Phase A2) without changing CLI/behavior.
 - Local `.basalt` browser filters strictly to `.basalt` extension (case-insensitive).

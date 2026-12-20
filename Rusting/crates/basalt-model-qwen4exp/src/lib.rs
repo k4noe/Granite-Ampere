@@ -8,6 +8,7 @@
 //! selects, and the tensor layout its dense index must have. It does not share a universal parser
 //! with any other model.
 
+pub mod cuda;
 pub mod geometry;
 pub mod layout;
 pub mod provider;
@@ -27,8 +28,9 @@ pub use provider::{
     ExpertsView, Fp8RowRef, GgufTensorRef, MtpKind, MtpTensorRef, MtpView, PackWeights, ResolvedWeight,
     RowI8Ref, WeightStorage,
 };
+pub use cuda::{CudaStats, Qwen4CudaEngine};
 pub use reference::{
-    forward_token, ngram_rows, PleConsts, RefMatrix, RefPle, RefState, RefWeights,
+    forward_layers, forward_token, ngram_rows, PleConsts, RefMatrix, RefPle, RefState, RefWeights,
 };
 pub use weights::{LayerView, WeightMeta, WeightTable};
 
@@ -70,5 +72,8 @@ impl LoadedPack {
         Ok(Self { geometry, shape_index, weights })
     }
 }
+
+
+
 
 

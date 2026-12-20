@@ -1,0 +1,9 @@
+[package]
+name = "basalt-cuda"
+description = "Dynamic CUDA driver + NVRTC loader for the Rusting engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

@@ -702,6 +702,29 @@ pub fn forward_token(
     token: i64,
 ) -> Result<Vec<f32>, String> {
     let n = cfg.n_embd as usize;
+    let r = forward_layers(cfg, w, st, token, 0..cfg.n_layers)?;
+    let (mixed, _) = hc_read(cfg, w, &r, "output_hc", -1, false)?;
+    let head = w.matrix("output.weight")?;
+    if head.cols != n {
+        return Err(format!("output.weight cols {} != n_embd {n}", head.cols));
+    }
+    let logits = project(head, &mixed);
+    st.r = r;
+    finish_token(st, token);
+    Ok(logits)
+}
+
+/// Runs a sub-range of layers and returns the residual stack at the end (for layer-by-layer parity
+/// against another backend). State is updated for the layers run; `forward_token` composes the full
+/// range with the head and token-history update.
+pub fn forward_layers(
+    cfg: &ModelGeometry,
+    w: &RefWeights,
+    st: &mut RefState,
+    token: i64,
+    layers: std::ops::Range<i64>,
+) -> Result<Vec<f32>, String> {
+    let n = cfg.n_embd as usize;
     let hc = cfg.hc as usize;
     let embed = w.matrix("token_embd.weight")?;
     if embed.cols != n {
@@ -715,8 +738,10 @@ pub fn forward_token(
         st.r[c * n..(c + 1) * n].copy_from_slice(emb);
     }
     let mut r = st.r.clone();
-    for l in 0..cfg.n_layers {
-        if l == cfg.ple_layer {
+    for l in layers {
+        if l == cfg.ple_layer && w.ple.is_some() {
+            // PLE reads the current residual stack, not the stale pre-layer snapshot in st.r.
+            st.r.copy_from_slice(&r);
             ple_apply(cfg, w, st, l, token as i32)?;
             r.copy_from_slice(&st.r);
         }
@@ -731,15 +756,12 @@ pub fn forward_token(
         let bo = moe_forward(cfg, w, l, &mixed)?;
         hc_write(cfg, &mut r, &bo, &inject);
     }
-    let (mixed, _) = hc_read(cfg, w, &r, "output_hc", -1, false)?;
-    let head = w.matrix("output.weight")?;
-    if head.cols != n {
-        return Err(format!("output.weight cols {} != n_embd {n}", head.cols));
-    }
-    let logits = project(head, &mixed);
-    st.r = r;
+    Ok(r)
+}
+
+fn finish_token(st: &mut RefState, token: i64) {
     st.pos += 1;
     st.prev = [st.prev[1], token as i32];
-    Ok(logits)
 }
+
 
