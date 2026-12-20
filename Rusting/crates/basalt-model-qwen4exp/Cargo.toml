@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 basalt-container.workspace = true
+basalt-quant.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -68,6 +68,7 @@ name = "basalt-model-qwen4exp"
 version = "0.1.0"
 dependencies = [
  "basalt-container",
+ "basalt-quant",
  "serde_json",
 ]
 

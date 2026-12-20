@@ -10,6 +10,8 @@
 
 pub mod geometry;
 pub mod layout;
+pub mod provider;
+pub mod reference;
 pub mod weights;
 
 use basalt_container::{DenseIndex, ModelFile, PackMeta};
@@ -20,6 +22,14 @@ pub use geometry::{
     K_SHAPES, PLE_HEAD_DIM, PLE_N_HEADS,
 };
 pub use layout::check_all;
+pub use provider::{
+    decode_nvfp4_expert, q2_blob_bytes, Dflash2Config, Dflash2TensorRef, Dflash2View, ExpertWeights,
+    ExpertsView, Fp8RowRef, GgufTensorRef, MtpKind, MtpTensorRef, MtpView, PackWeights, ResolvedWeight,
+    RowI8Ref, WeightStorage,
+};
+pub use reference::{
+    forward_token, ngram_rows, PleConsts, RefMatrix, RefPle, RefState, RefWeights,
+};
 pub use weights::{LayerView, WeightMeta, WeightTable};
 
 /// A validated pack: its geometry, selected shape index and dense weight metadata, with the layout
@@ -60,3 +70,5 @@ impl LoadedPack {
         Ok(Self { geometry, shape_index, weights })
     }
 }
+
+

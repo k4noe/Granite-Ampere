@@ -190,14 +190,18 @@ pub fn decode_nvfp4_blob(
     down: &mut [f32],
 ) {
     let tail = Nvfp4Tail::read(blob);
-    let gu_blocks = ff * hidden / NVFP4_BLOCK_ELEMS;
-    let d_blocks = hidden * ff / NVFP4_BLOCK_ELEMS;
+    // Gate and up are each `[ff][hidden]`; `gu_blocks` is the total for both matrices. The old
+    // count omitted the factor 2, so only half of gate/up was filled and `down` read the middle of
+    // gate's data.
+    let gate_blocks = ff * (hidden / NVFP4_BLOCK_ELEMS);
+    let gu_blocks = 2 * gate_blocks;
+    let d_blocks = hidden * (ff / NVFP4_BLOCK_ELEMS);
 
     let mut scratch = [0f32; NVFP4_BLOCK_ELEMS];
     for b in 0..gu_blocks {
         decode_nvfp4_block(&blob[b * NVFP4_BLOCK_BYTES..], &mut scratch);
         // The block form stores doubled codes against a halved scale, so multiply back by the tail.
-        let scale = if b < gu_blocks / 2 { tail.s_gate } else { tail.s_up };
+        let scale = if b < gate_blocks { tail.s_gate } else { tail.s_up };
         for (k, v) in scratch.iter().enumerate() {
             gate_up[b * NVFP4_BLOCK_ELEMS + k] = v * scale;
         }
@@ -416,6 +420,41 @@ mod tests {
     }
 
     #[test]
+    fn nvfp4_blob_fills_gate_up_and_down_at_their_own_offsets() {
+        // 128 x 64 gives two blocks per gate/up matrix and two for down. Mark the first block of each
+        // matrix with the 0x21 code byte so a mistaken gate/up block count (the old half-count bug)
+        // shows up as zeros in up or down.
+        let hidden = 128usize;
+        let ff = 64usize;
+        let need = expert_data_bytes(hidden, ff);
+        let mut blob = vec![0u8; need];
+        let gate_blocks = ff * (hidden / NVFP4_BLOCK_ELEMS);
+        let up_at = gate_blocks * NVFP4_BLOCK_BYTES;
+        let down_at = 2 * up_at;
+        for at in [0, up_at, down_at] {
+            blob[at] = 0x38; // 1.0 whole / 0.5 block convention
+            blob[at + 4] = 0x21; // low code 1 -> 0.5 * tail, high code 2 -> 1.0 * tail
+        }
+        let tail_at = need - 16;
+        blob[tail_at..tail_at + 4].copy_from_slice(&2.0f32.to_le_bytes());
+        blob[tail_at + 4..tail_at + 8].copy_from_slice(&3.0f32.to_le_bytes());
+        blob[tail_at + 8..tail_at + 12].copy_from_slice(&5.0f32.to_le_bytes());
+
+        let mut gate_up = vec![0f32; 2 * ff * hidden];
+        let mut down = vec![0f32; hidden * ff];
+        decode_nvfp4_blob(&blob, hidden, ff, &mut gate_up, &mut down);
+        assert_eq!(gate_up[0], 1.0, "gate first block");
+        assert_eq!(gate_up[8], 2.0);
+        // Up's first block starts right after all of gate's blocks.
+        let up_values = ff * hidden;
+        assert_eq!(gate_up[up_values], 1.5, "up first block uses s_up");
+        assert_eq!(gate_up[up_values + 8], 3.0);
+        // Every value in the marked blocks is non-zero, and down reads its actual location.
+        assert_eq!(down[0], 2.5, "down first block uses s_down");
+        assert_eq!(down[8], 5.0);
+    }
+
+    #[test]
     fn tail_reads_three_scales() {
         let mut blob = vec![0u8; 32];
         blob[16..20].copy_from_slice(&1.5f32.to_le_bytes());
@@ -474,3 +513,4 @@ mod tests {
         assert!(Nvfp4Planes::split(&buf, 128, 64).is_none(), "a short buffer is refused");
     }
 }
+

@@ -22,7 +22,7 @@ The container reader accepts both version 2 (one file) and version 3 (one file o
 | --- | --- |
 | `basalt-container` | the `.basalt` container: v2/v3 header and section table (including multipart part tables), `meta` → GGUF view, `dense.index`, `experts.layout`, `hc8`, `meta.hc_fp8` |
 | `basalt-quant` | reference dequantisers: NVFP4 (both layouts), MXFP4, MXFP8, E4M3/E8M0, FP16/BF16, and the ggml block formats Q2_0, Q8_0, Q4_0, Q5_0, Q5_1, IQ4_NL, Q6_K, Q4_K, Q5_K, Q3_K, IQ4_XS |
-| `basalt-model-qwen4exp` | the independent `qwen4exp` package: geometry from `gguf_kv`, shape selection (`Flash`/`MoE`/`A3B`), dense-index weight metadata (including the `hc_fp8` rows), and the per-layer shape checks of `layout.cpp` |
+| `basalt-model-qwen4exp` | the independent `qwen4exp` package: geometry from `gguf_kv`, shape selection (`Flash`/`MoE`/`A3B`), dense-index weight metadata (including the `hc_fp8` rows), the per-layer shape checks of `layout.cpp`, Phase R4 typed weight provider (`PackWeights` over gguf/dense/dense_i8/hc_fp8/experts/mtp/dflash2 with row-int8, FP8-row and NVFP4 expert decoding) and the CPU FP32 reference forward |
 | `basalt-runtime` | Phase R2/R3 runtime API: `SessionConfig`, `TokenEvent`, `EngineError`, `EngineBackend` trait, lifecycle-managing `EngineSession`, `ReferenceBackend` subprocess bridge, `.basalt` Qwen tokenizer (byte-level BPE + qwen35 pre-tokenizer), output assembler and greedy/sampled token selection with Philox |
 | `granite-basalt-tui` | Phase A2 Rust TUI (Ratatui/Crossterm): chat, streaming SSE, model browser/launcher, tools, skills, commands, permissions |
 | `basalt-cli` | `basalt-rust`, whose `inspect` subcommand reads a pack without loading a weight and whose `describe` subcommand validates a pack through its model package |
@@ -130,3 +130,4 @@ are refused as architectures without a Rust model package yet.
 The next step is the `qwen4exp` weight loader (reading dense, `dense_i8`, `hc_fp8`, GGUF-native and
 expert blobs into host buffers) and a CPU reference forward/decode path; the other models follow one
 independent package at a time.
+

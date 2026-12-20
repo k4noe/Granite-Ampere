@@ -203,11 +203,20 @@ Scope decision: UI is now the **Phase A2 Rust TUI** (`granite-basalt-tui`, Ratat
   - Philox reference vectors and sampler sequences for 3 parameter sets
 - [x] Verify `cargo test -p basalt-runtime`: 4 unit + 4 lifecycle + 3 tokenizer/sampler integration tests pass (including real Qwen4 pack tokenizer parity)
 
-### Phase R4 — `.basalt` weight provider for Qwen4-Exp (next)
-- [ ] Map `gguf`, `dense`, `dense.index`, `dense_i8`, `hc_fp8`, `experts`/`experts.layout`, `mtp`, `dflash2` into one typed Rust weight view
-- [ ] Implement exact row-int8, FP8-row and NVFP4 expert-tail decoding in Rust
-- [ ] Add a weight-view validation test over the real Qwen4 pack
-- [ ] Add a CPU reference forward path for a small synthetic Qwen4 fixture
+### Phase R4 - `.basalt` weight provider for Qwen4-Exp (done 2026-12-20)
+- [x] Map `gguf`, `dense`, `dense.index`, `dense_i8`, `hc_fp8`, `experts`/`experts.layout`, `mtp`, `dflash2` into one typed Rust weight view
+  - `basalt-model-qwen4exp::provider::PackWeights` validates every source at open: dense-pool rows and shape-only rows, `dense_i8` row-int8 codes + FP32 scales, `hc_fp8` E4M3 codes + BF16 row scales (including MTP entries), GGUF tensor table (embeddings/PLE table with row gather), `head_i8` output head, `experts`/`experts.layout` (uniform v6 and per-expert v8 offsets), `mtp/dense` simple index + `mtp/experts` Q2_0 + draft vocabulary, and `dflash2` config/tensor table
+  - `ResolvedWeight` / `WeightStorage` resolve names across sources and decode dense F32/BF16/F16, row-int8, FP8-row, GGUF Q8_0/IQ4_NL/Q2_0/MXFP4/MXFP8/NVFP4 blocks, MTP Q8_0/BF16/F32/F16 and DFlash 2 F32/BF16/Q8_0/NVFP4_PLANES to row-major `f32`
+  - resolution prefers a real dense-pool row over a duplicate `dense_i8` copy (the real pack's QSA indexer projections), matching the C++ decode path
+- [x] Implement exact row-int8, FP8-row and NVFP4 expert-tail decoding in Rust
+  - row-int8: `(code as i8 as f32) * f32_le(scale[row])`
+  - FP8-row: `decode_e4m3(code) * bf16_to_f32(scale[row])`
+  - NVFP4 expert: verified blob length, FP32 `{s_gate, s_up, s_down, 0}` tail, context-gate/up/down decode fixed to count both gate and up matrices (the previous `decode_nvfp4_blob` omitted the factor 2 and read `down` from inside gate's data); regression test added in `basalt-quant::fp4`
+- [x] Add a weight-view validation test over the real Qwen4 pack
+  - `crates/basalt-model-qwen4exp/tests/provider_real_pack.rs` validates the real `Qwen4-35B-A3B-NVFP4.basalt`: K_A3B geometry, 270 `dense_i8` rows, 168 `hc_fp8` rows, 2 GGUF tensors, 40-layer experts layout (18,119,557,120 B), 23 MTP dense tensors / Q2_0 expert size, 81 DFlash 2 tensors, and decodes representative dense, row-int8, FP8-row, GGUF, MTP, DFlash 2 and full NVFP4 expert values (path from `BASALT_QWEN4_PACK` or the machine default; skips only when the pack is absent)
+- [x] Add a CPU reference forward path for a small synthetic Qwen4 fixture
+  - `basalt-model-qwen4exp::reference`: generic FP32 single-token forward with hyper-connections, GDN recurrence/convolution/norms, QSA partial NEOX RoPE/GQA/output gate, MoE routing + SwiGLU routed/shared experts, PLE n-gram gather/norms/gate/conv/history, final read and output head; QSA indexer selection is exact while context is below the identity selection width and returns an explicit error beyond it
+  - `crates/basalt-model-qwen4exp/tests/reference_forward.rs`: tiny 4-layer (3 GDN + 1 QSA), 4-stream, 4-expert top-2 + shared, PLE-on-layer-1 fixture; checks finite logits, determinism, causal prefix independence, history dependence, state/cache growth and n-gram cut rules
 
 ### Phase R5 — CUDA/NVRTC kernels for Qwen4-Exp
 - [ ] Add CUDA dynamic loader and NVRTC kernel compilation/cache for SM86
@@ -237,7 +246,8 @@ No separate checklist: delivered under **Phase A2** above (`granite-basalt-tui` 
 - 2026-12-20: Root fallback added for dev-tree `serve`/`ui` so `Rusting/target/<profile>/basalt-rust.exe` finds the bundled assets without installing into `bin/`.
 - 2026-12-20: PLAN.MD consolidated to remove duplicate/clashing plans: Plan B folded into Rusting R2–R7; duplicate Phase R8 folded into completed Phase A2; stale "Phase A2 pending"/"Python-only TUI"/session-restore items annotated as superseded.
 - 2026-12-20: **Phase R2 complete:** `basalt-runtime` crate added with `EngineSession`/`SessionConfig`/`TokenEvent`/`EngineError`/`EngineBackend`, `ReferenceBackend` subprocess backend and `Options -> SessionConfig` conversion in `basalt-cli`; all runtime/cli tests pass.
-- 2026-12-20: **Phase R3 complete:** `basalt-runtime::tokenizer` (`.basalt` section loader, byte-level BPE, exact qwen35 pretokenizer + Unicode ranges, `OutputAssembler`) and `sampler` (greedy, seed/top-k/top-p/temperature, Philox 4x32-10, stop ids); parity fixtures pass against Python reference on synthetic vocabulary and real Qwen4-35B-A3B pack. Next phase: R4.
+- 2026-12-20: **Phase R3 complete:** `basalt-runtime::tokenizer` (`.basalt` section loader, byte-level BPE, exact qwen35 pretokenizer + Unicode ranges, `OutputAssembler`) and `sampler` (greedy, seed/top-k/top-p/temperature, Philox 4x32-10, stop ids); parity fixtures pass against Python reference on synthetic vocabulary and real Qwen4-35B-A3B pack.
+- 2026-12-20: **Phase R4 complete:** `basalt-model-qwen4exp::provider::PackWeights` typed view over gguf/dense/dense.index/dense_i8/hc_fp8/experts/mtp/dflash2 with exact row-int8, FP8-row and NVFP4 expert-tail decoding (fixed `decode_nvfp4_blob` gate/up block count in `basalt-quant`); real Qwen4 pack validation passes; `reference` CPU forward covers GDN/QSA/hyper-connections/PLE/MoE on a tiny synthetic fixture with determinism/state tests. Next phase: R5.
 
 - 2026-12-19: Rust toolchain (`stable-x86_64-pc-windows-msvc`) was incomplete (missing manifest); `rustup` reinstall cannot download `static.rust-lang.org` from this environment (timeout). Cargo registry cache is empty. Therefore Phase A MVP is implemented in **Python stdlib only** as a working fallback, structured to port to Rust later (Phase A2) without changing CLI/behavior.
 - Local `.basalt` browser filters strictly to `.basalt` extension (case-insensitive).
@@ -246,3 +256,4 @@ No separate checklist: delivered under **Phase A2** above (`granite-basalt-tui` 
 - 2026-12-19: `build.bat` / `build.sh` updated to bundle `tui/granite_basalt_tui.py` into `bin/tui/` and print `basalt --ui`; `ui.cpp` now resolves TUI beside `basalt.exe` first (`bin/tui`), then `<root>/tui`. Rebuilt installed `basalt.exe` after this change.
 - 2026-12-19: Installed `basalt.exe` rebuilt with `BASALT_MODELS="qwen4exp;gemma4;inkling2"` because the prior binary only contained `qwen4exp` (launcher choices 2/3 failed with "architecture is 'gemma4', a Basalt model this build left out"). Verified launcher choice 2 → `Gemma 4` loaded (~14s), choice 3 → `Inkling 2 Mini` loaded (~16s), both auto-selected in TUI. TUI now retries `/v1/models` and falls back to `/health.model`; launcher passes `--model` (handles model names with spaces).
 - 2026-12-19: Installed `Run_basalt.bat` rewritten to start the server hidden, wait for `/health` `loaded=true`, then launch the TUI attached to `http://127.0.0.1:8080/v1` (auto-selecting the loaded model). It attaches to a pre-existing Basalt server without stopping it; a server started by the launcher is stopped when the TUI exits. Verified end-to-end: Qwen4 loaded on :8080 and TUI auto-selected `Qwen4-35B-A3B` from the launcher. TUI now auto-fetches `/v1/models` when `--base-url` is given without `--model`.
+
