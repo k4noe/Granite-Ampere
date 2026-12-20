@@ -1,0 +1,665 @@
+# Infinite Context Engine — Development Plan
+
+**Project:** TUI Infinite Context Manager  
+**Version:** 1.0  
+**Status:** Development Blueprint
+
+## 1. Project Objective
+
+Build an independent Infinite Context Management Engine for local LLM inference.
+
+The engine must allow users to maintain extremely long conversations without continuously sending the entire conversation history to the inference backend.
+
+The system must minimize:
+- Context overflow.
+- Prefill latency.
+- Attention degradation.
+- Loss of important conversation information.
+- Repeated processing of identical prompts.
+- Unnecessary KV cache consumption.
+
+The architecture must remain independent of the inference engine.
+
+### Primary targets
+
+- Support 4B–100B+ parameter models.
+- Support MoE and dense architectures.
+- Support 32K, 64K, 128K and larger native context windows where supported.
+- Persistent memory across sessions.
+- Automatic context compaction.
+- Intelligent retrieval of historical information.
+- KV cache reuse and management.
+- Minimal impact on generation TPS.
+
+**Important:** Unlimited context means unlimited logical conversation history, not unlimited simultaneous attention tokens. The system must respect the model's native context limit.
+
+---
+
+## 2. Core Architecture
+
+Implement five independent subsystems.
+
+### 2.1 Active Context Manager
+
+Responsible for managing the context currently sent to the model.
+
+Responsibilities:
+- Track token usage.
+- Maintain system instructions.
+- Maintain current task context.
+- Prioritize relevant conversation messages.
+- Prevent context overflow.
+- Trigger automatic compaction.
+
+Suggested configuration:
+
+```toml
+[context]
+max_active_tokens = 32768
+compaction_threshold = 0.78
+minimum_reserved_tokens = 4096
+preserve_recent_messages = 12
+```
+
+The active context size must be configurable according to the model's actual context capability.
+
+### 2.2 Persistent Memory Engine
+
+Store conversation knowledge independently from the active context.
+
+Use SQLite as the primary database.
+
+Suggested database structure:
+
+```text
+memory/
+├── memory.db
+├── summaries/
+├── conversations/
+├── projects/
+├── embeddings/
+└── snapshots/
+```
+
+Memory categories:
+
+| Category | Description |
+|---|---|
+| User preferences | Persistent user preferences |
+| Project facts | Project-specific knowledge |
+| Technical decisions | Previously established decisions |
+| Code references | Source files and code locations |
+| Error history | Errors and their resolutions |
+| Conversation summaries | Historical conversation summaries |
+| Active tasks | Current work and objectives |
+
+Every memory entry should contain:
+- Unique ID.
+- Content.
+- Category.
+- Timestamp.
+- Source conversation.
+- Importance score.
+- Relevance metadata.
+- Optional embedding.
+- Reference to original source.
+
+Do not rely exclusively on summaries. Preserve original conversation records.
+
+### 2.3 Retrieval Engine (RAG)
+
+Retrieve relevant information from historical conversations and project files.
+
+Use a hybrid retrieval architecture:
+
+1. Keyword search using SQLite FTS5.
+2. Semantic retrieval using vector embeddings.
+3. Metadata filtering.
+4. Recency scoring.
+5. Importance scoring.
+6. Re-ranking.
+
+Suggested retrieval scoring:
+
+```text
+score =
+    semantic_similarity * 0.40 +
+    keyword_similarity  * 0.25 +
+    importance          * 0.20 +
+    recency             * 0.10 +
+    project_relevance   * 0.05
+```
+
+The scoring formula must be configurable.
+
+Retrieval workflow:
+
+```text
+New User Message
+       |
+       v
+Query Analysis
+       |
+       v
+Memory Retrieval
+       |
+       v
+Relevance Filtering
+       |
+       v
+Deduplication
+       |
+       v
+Context Injection
+       |
+       v
+Inference Backend
+```
+
+Only inject information that is relevant to the current task.
+
+### 2.4 Context Compactor
+
+Automatically compress older conversation history.
+
+Compaction must be hierarchical.
+
+**Level 1 — Message Compaction**
+
+Combine older messages into concise summaries.
+
+**Level 2 — Topic Compaction**
+
+Group related conversations into topic summaries.
+
+**Level 3 — Project Compaction**
+
+Maintain persistent project-level knowledge.
+
+**Level 4 — Global Memory**
+
+Maintain important facts that apply across projects.
+
+Example:
+
+```text
+Conversation History
+       |
+       v
+Message Summaries
+       |
+       v
+Topic Summaries
+       |
+       v
+Project Memory
+       |
+       v
+Global Memory
+```
+
+Compaction rules:
+
+- Never discard important technical decisions.
+- Preserve file paths and function names.
+- Preserve unresolved issues.
+- Preserve exact configuration values.
+- Preserve references to original messages.
+- Avoid summarizing code when the original code can be referenced.
+- Avoid repeatedly summarizing already-compacted information.
+- Never overwrite original conversation records.
+
+### 2.5 KV Cache Manager
+
+Manage inference-side attention state independently from conversation memory.
+
+Features:
+
+- KV cache reuse.
+- Prefix caching.
+- KV cache quantization where supported.
+- Cache persistence where supported.
+- Cache invalidation.
+- Cache memory monitoring.
+- Cache recovery after interrupted sessions.
+
+Support backend-specific implementations.
+
+Do not assume all inference engines expose the same KV cache API.
+
+Separate the implementation into:
+
+```text
+kv/
+├── kv_interface
+├── llama_cpp_adapter
+├── rusting_strata_adapter
+├── cache_registry
+├── cache_storage
+└── cache_policy
+```
+
+KV cache and persistent conversation memory are separate systems.
+
+If the KV cache becomes invalid, reconstruct the active context from persistent conversation records and memory.
+
+---
+
+## 3. Context Optimization
+
+### 3.1 Prefix Caching
+
+Preserve identical prompt prefixes between consecutive requests.
+
+Expected behavior:
+
+```text
+Request 1:
+[System][Memory][History][Message A]
+
+Request 2:
+[System][Memory][History][Message A][Message B]
+```
+
+Reuse cached prefix when supported by the backend.
+
+Do not modify earlier prompt tokens unnecessarily.
+
+### 3.2 Chunked Prefill
+
+Support configurable prefill chunk sizes.
+
+Example:
+
+```toml
+[prefill]
+enabled = true
+chunk_size = 2048
+dynamic_chunking = true
+```
+
+The actual implementation must follow backend capabilities.
+
+### 3.3 Context Shifting
+
+When active context reaches its limit:
+
+1. Identify obsolete messages.
+2. Preserve recent messages.
+3. Preserve critical project information.
+4. Compact historical messages.
+5. Retrieve relevant memory.
+6. Rebuild the active context.
+7. Continue the conversation.
+
+Never blindly delete the oldest messages.
+
+### 3.4 KV Quantization
+
+Provide configurable KV cache quantization.
+
+Initial experimental targets:
+
+- Q8
+- Q4
+- Backend-specific low-bit formats.
+
+Benchmark quality, memory consumption, and TPS before selecting defaults.
+
+---
+
+## 4. Anti-Hallucination and Context Quality
+
+Long conversations can cause attention dilution and retrieval errors.
+
+Implement the following protections:
+
+### Memory Priority
+
+| Priority | Information |
+|---|---|
+| P0 | System instructions |
+| P1 | Current task |
+| P2 | Important technical decisions |
+| P3 | Relevant source code and references |
+| P4 | Historical conversation |
+| P5 | Low-relevance information |
+
+### Source Grounding
+
+When answering questions about existing projects:
+
+- Prefer original source files over generated summaries.
+- Include file references.
+- Verify important technical claims against source material.
+- Distinguish confirmed facts from assumptions.
+- Avoid inventing missing project details.
+
+### Memory Conflict Resolution
+
+If two memories contradict each other:
+
+1. Check timestamps.
+2. Check source reliability.
+3. Identify whether the newer information explicitly supersedes the old information.
+4. Preserve historical versions.
+5. Ask for clarification when necessary.
+
+---
+
+## 5. Engine-Independent Backend Architecture
+
+Create a unified inference interface.
+
+```text
+inference/
+├── backend_interface
+├── llama_cpp
+├── rusting_strata
+├── unsloth
+├── openai_compatible
+└── backend_registry
+```
+
+Standard interface:
+
+```rust
+trait InferenceBackend {
+    fn load_model(&self) -> Result<()>;
+
+    fn generate(&self, request: Request)
+        -> Result<Response>;
+
+    fn tokenize(&self, text: &str)
+        -> Result<Vec<Token>>;
+
+    fn get_context_limit(&self)
+        -> Result<usize>;
+
+    fn get_cache_info(&self)
+        -> Result<CacheInfo>;
+
+    fn clear_cache(&self)
+        -> Result<()>;
+}
+```
+
+Backend-specific features must be optional.
+
+Do not assume that an OpenAI-compatible API exposes tokenization, KV cache management, or prefix cache control.
+
+Use capability detection.
+
+---
+
+## 6. Suggested Project Structure
+
+```text
+infinite-context/
+│
+├── src/
+│   ├── main.rs
+│   │
+│   ├── context/
+│   │   ├── manager.rs
+│   │   ├── tracker.rs
+│   │   ├── compactor.rs
+│   │   └── prioritizer.rs
+│   │
+│   ├── memory/
+│   │   ├── database.rs
+│   │   ├── storage.rs
+│   │   ├── summaries.rs
+│   │   └── projects.rs
+│   │
+│   ├── retrieval/
+│   │   ├── search.rs
+│   │   ├── embeddings.rs
+│   │   ├── ranking.rs
+│   │   └── reranker.rs
+│   │
+│   ├── kv/
+│   │   ├── interface.rs
+│   │   ├── registry.rs
+│   │   └── cache_manager.rs
+│   │
+│   ├── inference/
+│   │   ├── interface.rs
+│   │   ├── llama_cpp.rs
+│   │   └── rusting_strata.rs
+│   │
+│   ├── monitoring/
+│   │   ├── metrics.rs
+│   │   ├── token_usage.rs
+│   │   └── latency.rs
+│   │
+│   └── tui/
+│       ├── chat.rs
+│       ├── memory_view.rs
+│       ├── context_view.rs
+│       └── settings.rs
+│
+├── memory/
+├── config/
+├── tests/
+├── benchmarks/
+└── Cargo.toml
+```
+
+---
+
+## 7. TUI Interface Requirements
+
+The TUI should expose context management information.
+
+### Main Chat Screen
+
+Display:
+
+- Current model.
+- Active context usage.
+- KV cache usage.
+- Prompt tokens.
+- Cached tokens, when available.
+- Prefill speed.
+- Generation TPS.
+- Memory retrieval status.
+- Compaction status.
+
+Example:
+
+```text
+MODEL: Qwen 35B MoE
+
+CONTEXT
+Active       18,420 / 32,768
+Memory       12 entries retrieved
+KV Cache     Backend reported usage
+Cached       Backend reported tokens
+
+PERFORMANCE
+Prefill      1,250 tok/s
+Generation   42 tok/s
+
+MEMORY
+Project      SketchUp Ruby
+Compaction   Idle
+Retrieval    Complete
+```
+
+Values must come from actual measurements, not estimates presented as real backend metrics.
+
+### Memory Browser
+
+Allow users to:
+
+- Browse saved memories.
+- Search historical conversations.
+- Inspect project knowledge.
+- Edit incorrect memories.
+- Delete unwanted memories.
+- Restore historical conversation records.
+- View memory sources.
+
+### Context Inspector
+
+Allow users to inspect exactly what is being sent to the model.
+
+Include:
+
+- System prompt.
+- Retrieved memories.
+- Recent conversation.
+- Project context.
+- Token allocation.
+- Context exclusions.
+
+This is essential for debugging hallucinations.
+
+---
+
+## 8. Development Roadmap
+
+### Phase 1 — Foundation
+
+- [ ] Create Rust project.
+- [ ] Implement backend interface.
+- [ ] Implement token tracking.
+- [ ] Implement conversation storage.
+- [ ] Implement SQLite database.
+- [ ] Implement basic TUI context inspector.
+
+**Deliverable:** Functional TUI with persistent conversation storage.
+
+### Phase 2 — Memory Engine
+
+- [ ] Implement memory extraction.
+- [ ] Implement message summarization.
+- [ ] Implement hierarchical summaries.
+- [ ] Implement memory prioritization.
+- [ ] Implement project memory.
+- [ ] Implement memory browser.
+
+**Deliverable:** Conversations can continue across sessions without losing important historical information.
+
+### Phase 3 — Retrieval Engine
+
+- [ ] Implement SQLite FTS5.
+- [ ] Implement embeddings.
+- [ ] Implement semantic retrieval.
+- [ ] Implement hybrid ranking.
+- [ ] Implement deduplication.
+- [ ] Implement source references.
+
+**Deliverable:** Automatically retrieve historical information when relevant.
+
+### Phase 4 — Infinite Context Manager
+
+- [ ] Implement context token budget.
+- [ ] Implement automatic compaction.
+- [ ] Implement context shifting.
+- [ ] Implement memory injection.
+- [ ] Implement conflict detection.
+- [ ] Implement automatic context reconstruction.
+
+**Deliverable:** Logical unlimited conversation history.
+
+### Phase 5 — Inference Optimization
+
+- [ ] Implement prefix caching integration.
+- [ ] Implement chunked prefill configuration.
+- [ ] Implement KV cache capability detection.
+- [ ] Implement KV cache monitoring.
+- [ ] Implement backend-specific cache adapters.
+- [ ] Implement cache invalidation and recovery.
+
+**Deliverable:** Reduced redundant prefill and improved memory management.
+
+### Phase 6 — Benchmarking
+
+Test with:
+
+- Qwen 35B MoE.
+- NemoChonk 95B MoE.
+- Other compatible local GGUF models.
+
+Benchmark:
+
+| Metric | Measurement |
+|---|---|
+| Prefill latency | Milliseconds |
+| Prefill throughput | Tokens/second |
+| Generation throughput | Tokens/second |
+| Context reconstruction | Milliseconds |
+| Retrieval latency | Milliseconds |
+| Memory usage | RAM |
+| KV cache usage | VRAM/RAM |
+| Information retention | Accuracy |
+| Long conversation consistency | Evaluation score |
+
+Compare:
+
+1. Normal conversation without memory.
+2. Conversation with compaction.
+3. Conversation with hybrid retrieval.
+4. Conversation with prefix caching.
+5. Complete Infinite Context Engine.
+
+---
+
+## 9. Hardware Optimization
+
+Initial development target:
+
+- CPU: Intel i7-13700.
+- GPU: RTX 3060 12GB.
+- RAM: 64GB DDR5.
+- Storage: NVMe Gen4 1TB.
+- OS: Windows 11.
+
+Optimization priorities:
+
+1. Keep memory database on NVMe.
+2. Avoid unnecessary embedding generation.
+3. Use asynchronous memory operations.
+4. Avoid blocking generation during background compaction.
+5. Use GPU only when beneficial for embeddings or reranking.
+6. Keep KV cache management backend-specific.
+7. Monitor RAM and VRAM independently.
+
+Background memory operations must not interfere with active token generation.
+
+---
+
+## 10. Critical Engineering Rules
+
+1. Never confuse persistent memory with KV cache.
+2. Never assume unlimited context means unlimited model attention.
+3. Never summarize every message unnecessarily.
+4. Never discard original conversation records.
+5. Never inject all memories into every prompt.
+6. Never invalidate a valid KV prefix without reason.
+7. Never assume every backend supports the same cache operations.
+8. Never block token generation for background indexing.
+9. Always maintain source references for retrieved memories.
+10. Always benchmark actual performance.
+
+---
+
+## 11. Definition of Done
+
+The project is considered successful when:
+
+- A conversation can continue across multiple sessions.
+- Historical information can be retrieved accurately.
+- Context compaction operates automatically.
+- Important technical decisions survive compaction.
+- The active context remains within the model's supported limit.
+- Repeated prompt prefixes can be reused where supported.
+- Backend switching does not destroy persistent memory.
+- Users can inspect and control context composition.
+- Long conversations do not require repeatedly processing the entire historical transcript.
+
+**Final Goal:**
+
+Build an inference-engine-independent Infinite Context Engine that provides persistent, searchable, hierarchical memory and efficient context reconstruction for local LLMs, allowing models with limited native context windows to participate in effectively unlimited conversations without sacrificing important historical information.
