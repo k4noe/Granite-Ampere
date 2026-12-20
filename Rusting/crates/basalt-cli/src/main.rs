@@ -12,6 +12,7 @@ mod help;
 mod log;
 mod native_qwen4;
 mod options;
+mod serve_qwen4;
 mod platform;
 mod registry;
 mod runtime_config;
@@ -272,7 +273,6 @@ fn run_generate(argv: &[String]) -> i32 {
     // engine. `BASALT_RUST_NO_NATIVE_QWEN4=1` is an explicit A/B escape hatch back to the bridge,
     // and `BASALT_RUST_NATIVE_CLI_ONLY=1` keeps the Rust-only CLI path for its own tests.
     let native_qwen4 = std::env::var_os("BASALT_RUST_NO_NATIVE_QWEN4").is_none()
-        && !argv.iter().any(|a| a == "--serve")
         && find_model(argv, true)
             .ok()
             .flatten()
@@ -303,6 +303,9 @@ fn run_generate(argv: &[String]) -> i32 {
         return 2;
     };
     if ad.arch() == "qwen4exp" {
+        if o.serve {
+            return serve_qwen4::serve_qwen4(&o);
+        }
         return native_qwen4::generate_qwen4(&o);
     }
     // The CLI layer is ported; other model execution kernels are not yet.

@@ -7,8 +7,8 @@ they can be compared, they are.
 The Rust CLI mirrors `basalt.exe` (`--version`, `--list-flags`, `--help`, `--gpu-plan`, `serve`,
 `--ui`, and the full flag set). Qwen4-Exp generation runs natively through the Rust SM86 CUDA engine
 (`basalt-cuda` + `basalt-model-qwen4exp::cuda`, `Qwen4CudaEngine`) when a CUDA device and NVRTC are
-available; `--serve` and the other model packages still bridge to the reference `basalt.exe` until
-Phases R6/R7. Set `BASALT_CPP_ENGINE` to point at another engine binary,
+available, including `--serve` through the native stdin/stdout protocol runtime in Phase R6; the
+other model packages still bridge to the reference `basalt.exe` until Phase R7. Set `BASALT_CPP_ENGINE` to point at another engine binary,
 `BASALT_RUST_NO_NATIVE_QWEN4=1` to force the old Qwen4 bridge for an A/B comparison, or
 `BASALT_RUST_NO_BRIDGE=1` / `BASALT_RUST_NATIVE_CLI_ONLY=1` to exercise only the native Rust CLI path. The bundled UI/server assets live in `Rusting/tui`, `Rusting/serve` and
 `Rusting/data`; `basalt-rust --ui` and `basalt-rust serve` find them in both installed and development
@@ -25,10 +25,10 @@ The container reader accepts both version 2 (one file) and version 3 (one file o
 | `basalt-container` | the `.basalt` container: v2/v3 header and section table (including multipart part tables), `meta` → GGUF view, `dense.index`, `experts.layout`, `hc8`, `meta.hc_fp8` |
 | `basalt-quant` | reference dequantisers: NVFP4 (both layouts), MXFP4, MXFP8, E4M3/E8M0, FP16/BF16, and the ggml block formats Q2_0, Q8_0, Q4_0, Q5_0, Q5_1, IQ4_NL, Q6_K, Q4_K, Q5_K, Q3_K, IQ4_XS |
 | `basalt-cuda` | Phase R5 dynamic CUDA driver + NVRTC loader: loads `nvcuda.dll` and the toolkit NVRTC at run time, compiles kernels to SM86 PTX with an on-disk cache, and provides RAII device buffers/kernel launch without linking CUDA import libraries |
-| `basalt-model-qwen4exp` | the independent `qwen4exp` package: geometry from `gguf_kv`, shape selection (`Flash`/`MoE`/`A3B`), dense-index weight metadata (including the `hc_fp8` rows), the per-layer shape checks of `layout.cpp`, Phase R4 typed weight provider (`PackWeights` over gguf/dense/dense_i8/hc_fp8/experts/mtp/dflash2 with row-int8, FP8-row and NVFP4 expert decoding), the CPU FP32 reference forward, and Phase R5 SM86 CUDA kernel source + `Qwen4CudaEngine` (compressed dense weights on GPU, GPU GDN/QSA/PLE caches, bounded VRAM/RAM/SSD expert cache) |
+| `basalt-model-qwen4exp` | the independent `qwen4exp` package: geometry from `gguf_kv`, shape selection (`Flash`/`MoE`/`A3B`), dense-index weight metadata (including the `hc_fp8` rows), the per-layer shape checks of `layout.cpp`, Phase R4 typed weight provider (`PackWeights` over gguf/dense/dense_i8/hc_fp8/experts/mtp/dflash2 with row-int8, FP8-row and NVFP4 expert decoding), the CPU FP32 reference forward, and Phase R5/R6 SM86 CUDA kernel source + `Qwen4CudaEngine` (compressed dense weights on GPU, GPU GDN/QSA/PLE caches, bounded VRAM/RAM/SSD expert cache, conversation `EngineSnapshot` capture/restore, control-vector steering) |
 | `basalt-runtime` | Phase R2/R3 runtime API: `SessionConfig`, `TokenEvent`, `EngineError`, `EngineBackend` trait, lifecycle-managing `EngineSession`, `ReferenceBackend` subprocess bridge, `.basalt` Qwen tokenizer (byte-level BPE + qwen35 pre-tokenizer), output assembler and greedy/sampled token selection with Philox |
 | `granite-basalt-tui` | Phase A2 Rust TUI (Ratatui/Crossterm): chat, streaming SSE, model browser/launcher, tools, skills, commands, permissions |
-| `basalt-cli` | `basalt-rust`, whose `inspect` subcommand reads a pack without loading a weight and whose `describe` subcommand validates a pack through its model package |
+| `basalt-cli` | `basalt-rust`: `inspect`/`describe`, native Qwen4 generation, and the Phase R6 native stdin/stdout serve protocol (`serve_qwen4.rs`: `GEN`/`GENT`, solo-compatible slot commands, streaming `T`/`P`/`PP`, prompt-cache `RESUME`/`REUSED`, RAM conversation cache with `CONV` facts, control vectors). `INFO` currently advertises `batch_slots=0` (serialized requests; true concurrent slot batching and disk conversation tier are still open) |
 
 ```
 cargo build --release

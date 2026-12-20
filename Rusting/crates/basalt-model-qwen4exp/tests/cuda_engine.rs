@@ -64,6 +64,17 @@ fn cuda_qwen4_forward_runs_and_is_deterministic() {
     eprintln!("expert cache stats: {:?}", engine.stats());
     assert_ne!(logits, logits2);
 
+    // Snapshot after token 1; token 2 twice (once directly, once after restoring the snapshot) is identical.
+    engine.reset().expect("reset");
+    let first = engine.forward_token(1).expect("forward token 1");
+    let snap = engine.snapshot().expect("snapshot conversation state");
+    assert!(snap.bytes() > 0);
+    let second = engine.forward_token(2).expect("forward token 2");
+    engine.restore(&snap).expect("restore conversation state");
+    let second_again = engine.forward_token(2).expect("forward token 2 after restore");
+    assert_eq!(second, second_again, "snapshot restore reproduces the next-token logits");
+    assert_eq!(first, logits, "token 1 logits unchanged across engine cycles");
+
     // Reset restores the initial state: token 1 gives the same logits again.
     engine.reset().expect("reset");
     let again = engine.forward_token(1).expect("forward token 1 after reset");

@@ -20,6 +20,42 @@ pub struct CudaStats {
     pub expert_loads: u64,
 }
 
+/// A serializable copy of one conversation's GPU/host recurrent state for prompt and conversation
+/// caches. Only the used `pos` K/V cells are copied.
+#[derive(Clone)]
+pub struct EngineSnapshot {
+    pos: usize,
+    prev: [i32; 2],
+    gdn_state: Vec<(i64, Vec<f32>)>,
+    gdn_conv: Vec<(i64, Vec<f32>)>,
+    kv: Vec<(i64, Vec<f32>, Vec<f32>)>,
+    ple_history: Vec<f32>,
+    indexer: BTreeMap<i64, IndexerState>,
+    bytes: usize,
+}
+
+impl EngineSnapshot {
+    pub fn tokens_cached(&self) -> usize {
+        self.pos
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// A loaded control vector on the residual stack (`--control-vector` / `--control-vector-scaled`).
+/// `dir` is `n_layers * n_embd`, `s` is `n_layers`; `mode` 0 = project (unit direction, norm as s),
+/// 1 = add.
+#[derive(Clone)]
+pub struct ControlVector {
+    pub dir: Vec<f32>,
+    pub s: Vec<f32>,
+    pub mode: i32,
+    pub first: i64,
+    pub last: i64,
+}
+
 // ============================================================ expert residency cache ============
 
 struct SlotEntry {
@@ -154,6 +190,7 @@ struct GpuWeight {
 
 // ============================================================ indexer host state ================
 
+#[derive(Clone)]
 struct IndexerState {
     tail: Vec<f32>,
     dead: Vec<f32>,
@@ -283,6 +320,8 @@ pub struct Qwen4CudaEngine<'a> {
     ple_consts: Option<PleConsts>,
     rope_theta: f64,
     experts: RefCell<ExpertCache<'a>>,
+    cvec: Option<ControlVector>,
+    cvec_on: bool,
     max_context: usize,
     pos: usize,
     prev: [i32; 2],
@@ -455,6 +494,8 @@ impl<'a> Qwen4CudaEngine<'a> {
             ple_consts,
             rope_theta,
             experts: RefCell::new(experts),
+            cvec: None,
+            cvec_on: false,
             max_context,
             pos: 0,
             prev: [-1, -1],
@@ -490,6 +531,140 @@ impl<'a> Qwen4CudaEngine<'a> {
     /// Residual stack after each layer of the most recent token (debugging / CPU-reference parity).
     pub fn last_layer_trace(&self) -> Vec<(i64, Vec<f32>)> {
         self.layer_trace.borrow().clone()
+    }
+
+    /// Copies the current conversation state for a prompt/conversation-cache entry.
+    pub fn snapshot(&self) -> Result<EngineSnapshot, String> {
+        let s = self.geometry.ssm_state_size as usize;
+        let hv = self.geometry.ssm_v_heads as usize;
+        let channels = self.geometry.ssm_conv_channels as usize;
+        let d_conv = self.geometry.ssm_d_conv as usize;
+        let d = self.geometry.hc_dim() as usize;
+        let kv_dim = (self.geometry.n_head_kv * self.geometry.head_dim) as usize;
+        let mut gdn_state = Vec::new();
+        for (l, b) in &self.gdn_state {
+            gdn_state.push((*l, b.to_vec_f32(s * hv * s)?));
+        }
+        let mut gdn_conv = Vec::new();
+        for (l, b) in &self.gdn_conv {
+            gdn_conv.push((*l, b.to_vec_f32(channels * (d_conv - 1))?));
+        }
+        let kv_len = self.pos * kv_dim;
+        let mut kv = Vec::new();
+        for (l, (k, v)) in &self.kv {
+            let kk = if kv_len == 0 { Vec::new() } else { k.to_vec_f32(kv_len)? };
+            let vv = if kv_len == 0 { Vec::new() } else { v.to_vec_f32(kv_len)? };
+            kv.push((*l, kk, vv));
+        }
+        let ple_history = match &self.ple_history {
+            Some(h) => h.to_vec_f32(9 * d)?,
+            None => Vec::new(),
+        };
+        let indexer = self.indexer.borrow().clone();
+        let mut bytes = 0usize;
+        for (_, v) in &gdn_state {
+            bytes += v.len() * 4;
+        }
+        for (_, v) in &gdn_conv {
+            bytes += v.len() * 4;
+        }
+        for (_, k, v) in &kv {
+            bytes += (k.len() + v.len()) * 4;
+        }
+        bytes += ple_history.len() * 4;
+        for st in indexer.values() {
+            bytes += (st.tail.len() + st.dead.len() + st.pooled.len()) * 4;
+        }
+        Ok(EngineSnapshot {
+            pos: self.pos,
+            prev: self.prev,
+            gdn_state,
+            gdn_conv,
+            kv,
+            ple_history,
+            indexer,
+            bytes,
+        })
+    }
+
+    /// Restores a snapshot captured by [`Self::snapshot`] into this engine.
+    pub fn restore(&mut self, snap: &EngineSnapshot) -> Result<(), String> {
+        if snap.pos > self.max_context {
+            return Err(format!("snapshot position {} exceeds max_context {}", snap.pos, self.max_context));
+        }
+        let s = self.geometry.ssm_state_size as usize;
+        let hv = self.geometry.ssm_v_heads as usize;
+        let channels = self.geometry.ssm_conv_channels as usize;
+        let d_conv = self.geometry.ssm_d_conv as usize;
+        let d = self.geometry.hc_dim() as usize;
+        let kv_dim = (self.geometry.n_head_kv * self.geometry.head_dim) as usize;
+        for (l, vals) in &snap.gdn_state {
+            if vals.len() != s * hv * s {
+                return Err("snapshot GDN state has the wrong size".into());
+            }
+            let b = self.gdn_state.get(l).ok_or_else(|| format!("snapshot has GDN state for unknown layer {l}"))?;
+            b.copy_from_f32_at(0, vals)?;
+        }
+        for (l, vals) in &snap.gdn_conv {
+            if vals.len() != channels * (d_conv - 1) {
+                return Err("snapshot GDN conv state has the wrong size".into());
+            }
+            let b = self.gdn_conv.get(l).ok_or_else(|| format!("snapshot has GDN conv for unknown layer {l}"))?;
+            b.copy_from_f32_at(0, vals)?;
+        }
+        let kv_len = snap.pos * kv_dim;
+        for (l, kk, vv) in &snap.kv {
+            if kk.len() != kv_len || vv.len() != kv_len {
+                return Err("snapshot KV cache has the wrong size".into());
+            }
+            let (k, v) = self.kv.get(l).ok_or_else(|| format!("snapshot has KV cache for unknown layer {l}"))?;
+            if kv_len > 0 {
+                k.copy_from_f32_at(0, kk)?;
+                v.copy_from_f32_at(0, vv)?;
+            }
+        }
+        if let Some(h) = &self.ple_history {
+            if snap.ple_history.len() == 9 * d {
+                h.copy_from_f32_at(0, &snap.ple_history)?;
+            } else if !snap.ple_history.is_empty() {
+                return Err("snapshot PLE history has the wrong size".into());
+            }
+        }
+        *self.indexer.borrow_mut() = snap.indexer.clone();
+        self.pos = snap.pos;
+        self.prev = snap.prev;
+        self.device.sync()?;
+        Ok(())
+    }
+
+    /// Installs a control vector built from `--control-vector[-scaled]`; starts disabled until a
+    /// request asks for it (`cvec=1`, the serve default).
+    pub fn set_control_vector(&mut self, cv: ControlVector) -> Result<(), String> {
+        let n = self.geometry.n_embd as usize;
+        let l = self.geometry.n_layers as usize;
+        if cv.dir.len() != l * n || cv.s.len() != l {
+            return Err(format!(
+                "control vector tables are {}/{} values, expected {}/{}",
+                cv.dir.len(),
+                cv.s.len(),
+                l * n,
+                l
+            ));
+        }
+        if cv.mode != 0 && cv.mode != 1 {
+            return Err("control vector mode must be 0 (project) or 1 (add)".into());
+        }
+        self.cvec = Some(cv);
+        self.cvec_on = false;
+        Ok(())
+    }
+
+    pub fn set_control_vector_enabled(&mut self, on: bool) {
+        self.cvec_on = on && self.cvec.is_some();
+    }
+
+    pub fn control_vector_active(&self) -> bool {
+        self.cvec_on && self.cvec.is_some()
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
@@ -1263,6 +1438,30 @@ impl<'a> Qwen4CudaEngine<'a> {
             let (mixed, inject) = self.hc_read(&r, l, "hc_ffn", true)?;
             let bo = self.moe_forward(l, &mixed)?;
             self.hc_write(&mut r, &bo, &inject)?;
+            if self.cvec_on {
+                if let Some(cv) = &self.cvec {
+                    let l = l as usize;
+                    if l as i64 >= cv.first && l as i64 <= cv.last && cv.s[l] != 0.0 {
+                        let n = self.geometry.n_embd as usize;
+                        let hc = self.geometry.hc as usize;
+                        let v = &cv.dir[l * n..(l + 1) * n];
+                        let s = cv.s[l];
+                        for c in 0..hc {
+                            let row = &mut r[c * n..(c + 1) * n];
+                            if cv.mode == 0 {
+                                let dot = s * row.iter().zip(v).map(|(a, b)| a * b).sum::<f32>();
+                                for j in 0..n {
+                                    row[j] -= dot * v[j];
+                                }
+                            } else {
+                                for j in 0..n {
+                                    row[j] += v[j];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             self.layer_trace.borrow_mut().push((l, r.clone()));
         }
         let (mixed, _) = self.hc_read(&r, -1, "output_hc", false)?;
@@ -1274,7 +1473,3 @@ impl<'a> Qwen4CudaEngine<'a> {
         Ok(logits)
     }
 }
-
-
-
-

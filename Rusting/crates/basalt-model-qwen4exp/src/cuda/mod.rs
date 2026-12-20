@@ -7,6 +7,8 @@
 
 mod engine;
 
-pub use engine::{CudaStats, Qwen4CudaEngine};
+pub use engine::{ControlVector, CudaStats, EngineSnapshot, Qwen4CudaEngine};
 
 pub(crate) const KERNEL_SRC: &str = include_str!("qwen4_kernels.cu");
+
+
