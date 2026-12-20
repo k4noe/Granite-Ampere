@@ -61,16 +61,13 @@ pub fn generate_gemma4(o: &Options) -> i32 {
     };
 
     let t_start = Instant::now();
-    let mut logits = Vec::new();
-    for &tok in &o.tokens {
-        match engine.forward_token(tok) {
-            Ok(v) => logits = v,
-            Err(e) => {
-                log::error("basalt generate", &format!("forward token {tok}: {e}"));
-                return 1;
-            }
+    let mut logits = match engine.forward_chunk(&o.tokens) {
+        Ok(v) => v,
+        Err(e) => {
+            log::error("basalt generate", &format!("forward prompt: {e}"));
+            return 1;
         }
-    }
+    };
     let prefill_ms = t_start.elapsed().as_secs_f64() * 1000.0;
     let decode_start = Instant::now();
     let mut produced: Vec<i64> = Vec::new();
@@ -137,9 +134,10 @@ pub fn generate_gemma4(o: &Options) -> i32 {
     log::info(
         "basalt generate",
         &format!(
-            "expert cache: vram hits {} ram hits {} ssd loads {} ({} cached loads)",
-            st.vram_hits, st.ram_hits, st.ssd_reads, st.expert_loads
+            "expert cache: vram hits {} ram hits {} ssd loads {} ({} cached loads) cpu experts {}",
+            st.vram_hits, st.ram_hits, st.ssd_reads, st.expert_loads, st.cpu_experts
         ),
     );
     0
 }
+

@@ -159,6 +159,29 @@ impl<'a> ExpertCache<'a> {
         Ok((self.vram.ptr() + (slot * self.slot_bytes) as u64, tail))
     }
 
+    /// Fills free VRAM slots in profile rank order (hottest experts first).
+    fn preload_profile(&mut self, pairs: &[(i64, i64)]) -> Result<usize, String> {
+        let n_slots = self.slots.len();
+        let mut tick = (n_slots + 1) as u64;
+        let mut loaded = 0usize;
+        for slot in 0..n_slots.min(pairs.len()) {
+            let (layer, expert) = pairs[slot];
+            if layer < 0 || expert < 0 { continue; }
+            let key = (layer, expert);
+            if self.map.contains_key(&key) { continue; }
+            let (off, len) = self.experts.expert_span(layer, expert)?;
+            if off + len > self.experts.section.len() || len > self.slot_bytes { continue; }
+            self.vram
+                .copy_from_bytes_at(slot * self.slot_bytes, &self.experts.section[off..off + len])
+                .map_err(|e| format!("expert preload {key:?}: {e}"))?;
+            tick -= 1;
+            self.slots[slot] = Some(SlotEntry { key, last: tick });
+            self.map.insert(key, slot);
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
     /// Warms the layer's selected experts into VRAM before their projections run.
     fn prefetch(&mut self, layer: i64, experts: &[i64]) -> Result<(), String> {
         for &e in experts {
@@ -450,7 +473,7 @@ impl<'a> Qwen4CudaEngine<'a> {
             std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default)
         };
         let want_vram = env_mb("BASALT_RUST_EXPERT_VRAM_MB", 3072) * 1024 * 1024;
-        let reserve = 512 * 1024 * 1024;
+        let reserve = env_mb("BASALT_RUST_VRAM_RESERVE_MB", 512) * 1024 * 1024;
         let vram_budget = want_vram.min(free.saturating_sub(reserve));
         if vram_budget < 16 * 1024 * 1024 {
             return Err(format!(
@@ -458,8 +481,49 @@ impl<'a> Qwen4CudaEngine<'a> {
                 free / 1048576
             ));
         }
-        let ram_budget = env_mb("BASALT_RUST_EXPERT_RAM_MB", 1024) * 1024 * 1024;
-        let experts = ExpertCache::new(device.clone(), experts_view, vram_budget, ram_budget)?;
+        let ram_budget = env_mb("BASALT_RUST_EXPERT_RAM_MB", 0) * 1024 * 1024;
+        let mut experts = ExpertCache::new(device.clone(), experts_view, vram_budget, ram_budget)?;
+        {
+            let nl = experts.experts.layout.layers.len();
+            let ne = experts.experts.layout.n_expert.max(0) as usize;
+            let prof_name = format!("qwen4exp-{nl}x{ne}.prof");
+            let mut cands: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(cwd) = std::env::current_dir() {
+                let mut p = cwd;
+                loop {
+                    cands.push(p.join("data").join("profiles").join(&prof_name));
+                    if !p.pop() { break; }
+                }
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let mut p = exe.parent().map(|x| x.to_path_buf());
+                while let Some(d) = p {
+                    cands.push(d.join("data").join("profiles").join(&prof_name));
+                    p = d.parent().map(|x| x.to_path_buf());
+                }
+            }
+            if let Some(pp) = cands.into_iter().find(|x| x.is_file()) {
+                if let Ok(raw) = std::fs::read(&pp) {
+                    if raw.len() >= 20 {
+                        let rd = |o: usize| u32::from_le_bytes([raw[o], raw[o+1], raw[o+2], raw[o+3]]);
+                        let pnl = rd(4) as usize; let pne = rd(8) as usize; let n_ranked = rd(16) as usize;
+                        if pnl == nl && pne == ne && raw.len() >= 20 + n_ranked * 4 {
+                            let mut pairs = Vec::with_capacity(n_ranked);
+                            for i in 0..n_ranked {
+                                let o = 20 + i * 4;
+                                let l = u16::from_le_bytes([raw[o], raw[o+1]]) as i64;
+                                let e = u16::from_le_bytes([raw[o+2], raw[o+3]]) as i64;
+                                pairs.push((l, e));
+                            }
+                            let loaded = experts.preload_profile(&pairs)?;
+                            if loaded > 0 {
+                                eprintln!("qwen4: preloaded {loaded} experts from {}", pp.display());
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         Ok(Self {
             pw,

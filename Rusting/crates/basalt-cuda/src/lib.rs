@@ -592,6 +592,7 @@ pub enum Arg {
     I32(i32),
     U32(u32),
     F32(f32),
+    F64(f64),
 }
 
 impl Arg {
@@ -602,6 +603,7 @@ impl Arg {
             Arg::I32(v) => b[..4].copy_from_slice(&v.to_ne_bytes()),
             Arg::U32(v) => b[..4].copy_from_slice(&v.to_ne_bytes()),
             Arg::F32(v) => b[..4].copy_from_slice(&v.to_ne_bytes()),
+            Arg::F64(v) => b.copy_from_slice(&v.to_ne_bytes()),
         }
         b
     }

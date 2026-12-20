@@ -9,5 +9,7 @@ license.workspace = true
 [dependencies]
 basalt-container.workspace = true
 basalt-quant.workspace = true
+basalt-cpu.workspace = true
 basalt-cuda.workspace = true
 serde_json.workspace = true
+

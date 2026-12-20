@@ -285,3 +285,127 @@ No separate checklist: delivered under **Phase A2** above (`granite-basalt-tui` 
 - 2026-12-19: Installed `basalt.exe` rebuilt with `BASALT_MODELS="qwen4exp;gemma4;inkling2"` because the prior binary only contained `qwen4exp` (launcher choices 2/3 failed with "architecture is 'gemma4', a Basalt model this build left out"). Verified launcher choice 2 → `Gemma 4` loaded (~14s), choice 3 → `Inkling 2 Mini` loaded (~16s), both auto-selected in TUI. TUI now retries `/v1/models` and falls back to `/health.model`; launcher passes `--model` (handles model names with spaces).
 - 2026-12-19: Installed `Run_basalt.bat` rewritten to start the server hidden, wait for `/health` `loaded=true`, then launch the TUI attached to `http://127.0.0.1:8080/v1` (auto-selecting the loaded model). It attaches to a pre-existing Basalt server without stopping it; a server started by the launcher is stopped when the TUI exits. Verified end-to-end: Qwen4 loaded on :8080 and TUI auto-selected `Qwen4-35B-A3B` from the launcher. TUI now auto-fetches `/v1/models` when `--base-url` is given without `--model`.
 
+---
+
+## Phase R9 — Pure-Rust SM86 performance (prefill/decode) + RustingStrata model coverage (`.basalt` only)
+
+Status: **in progress** (started 2026-12-20: R9.0 partial, R9.1 Gemma 4 hybrid foundation + GPU attention/KV, R9.2 profile preload/cache + Inkling 2 split NVFP4/MXFP8 pools/RAM tier; R9.3/R9.4 and new model packages pending — see "R9 progress" below). Goal: close the prefill/decode gap against the C++ engine (`Qwen4 5.74 vs 61.85`, `Gemma4 5.78 vs 49.4`, `Inkling2 4.22 vs 43.6 tok/s` on the R7 probe) with pure Rust + NVRTC CUDA, no C++ runtime/link/bridge in native generation. Techniques are studied from `F:\VibeCode\RustingStrata-1.8.6` (pure Rust + NVRTC; RustingStrata License 1.0 — reimplement ideas for `.basalt` NVFP4/MXFP8 packs and keep its attribution/license terms if any code is adapted). Existing model packages stay independent; each new model gets its own parser, architecture, protocol, drafter and tests; no universal parser/forward and no GGUF runtime loader in `basalt-rust` (GGUF remains only a converter/tool concern).
+
+### Phase R9.0 — Baseline, profiling and parity harness
+
+- [x] Add per-stage timers (embed, norm, attention, dense projection, router, expert miss/stage/load, CPU worker, combine, output head) for native decode and prefill, with warm-up vs cold cache separated. (`BASALT_RUST_PROFILE=1` in the Gemma 4 engine reports stage1/host-attention/stage2/host-MLP/stage3/expert-load per token; port to Inkling 2/Qwen4 and prefill still pending.)
+- [ ] Record GPU events and host wall time so kernel time, DMA/copy, CPU-expert time and idle waits are distinguishable.
+- [ ] Add a fixed benchmark matrix for the 3 available packs: token-ID probe (same as R7, 16 decode tokens) plus a longer text prompt and a prefill-only probe.
+- [x] Preserve existing greedy outputs and logits as the parity baseline; every R9 step compares against it before/after. (Gemma 4 hybrid logits are bit-identical to the legacy host path: max/mean error 0 on the probe.)
+- [ ] Add a logit error report (max/mean absolute difference, top-1 agreement, near-tie notes) for fast-kernel paths.
+- [x] Add env/CLI switches for experimental paths with safe defaults. (`BASALT_RUST_LEGACY`, `BASALT_RUST_PROFILE`, `BASALT_RUST_EXPERT_PROFILE`, `BASALT_RUST_CPU_EXPERTS`; `GRAPH`/`CHUNK`/`SPEC` switches still to add.)
+
+### Phase R9.1 — Resident GPU execution + fast quantized kernels
+
+- [ ] Add CUDA graph capture/replay to `basalt-cuda` (`begin_capture`/`end_capture`/`cuGraphLaunch`, cached by shape/slot key, fallback to direct launches, memory-full fallback).
+- [ ] Add persistent GPU scratch slabs, multi-stream/events not blocking host work, and pinned host-mapped mailbox allocation.
+- [x] Write fast NVFP4/MXFP8 GEMV kernels for SM86 with exact FP32-accumulate semantics first. (Gemma 4: bit-exact unrolled FP8 matvec/head kernels with shared-row `uint4` loads, branchless E4M3/UE4M3 math, unrolled exact-order NVFP4 expert gate/up/down; vectorized warp/tensor-core and dp4a/int8 paths still pending for the other engines.)
+- [ ] Add tiled GEMM kernels for chunked prefill (reuse each loaded weight row across tokens) and grouped-MoE GEMM over `(token, expert)` pairs sorted by expert; add optional dp4a/int8-activation or FP16-MMA path only after parity gate passes.
+- [ ] Fuse RMSNorm/L2 norm/RoPE/softcap/softmax/SwiGLU/top-k/router/combine on GPU; keep activations and layer state in VRAM instead of `copy_from_f32` → launch → `sync` → `to_vec_f32` per matrix.
+- [ ] Prove the foundation on Gemma 4 first: eliminate `matvec_fp8_host` host round-trips, run attention/KV/MoE/head from resident kernels + graph, keep greedy parity; target decode ≥ 20 tok/s before porting.
+- [ ] Port the same resident-decode pattern to Inkling 2 (attention/conv/depth-mix/loop-controller/state on GPU, host only for unavoidable router input initially) and Qwen4 (GDN/QSA/hyper-connections/PLE/MoE on GPU).
+- [ ] Measure per-stage improvement against R9.0 baseline and record kernel launch count per token.
+
+### Phase R9.2 — Expert cache + asynchronous CPU expert worker
+
+- [ ] Replace the synchronous `basalt-cpu` patch with AVX2/FMA multi-row kernels, zero-copy mmap slices (no `to_vec()` per miss), multi-token-major expert batching, and no per-expert heap allocation.
+- [ ] Add a shared expert-cache module: VRAM slot pools per expert layout (NVFP4/MXFP8), GPU-side expert→slot table, decaying usage counts, fill-free-slots then swap-coldest policy, optional saved usage profile under `data/profiles`, and budget derived from actual free VRAM minus margin.
+- [x] Read expert blobs in place from the mapped pack; add Windows prefetch/`VirtualLock` option for hot pages; optional RAM tier only for experts evicted from VRAM; never perform synchronous SSD reads in the decode critical path. (Gemma 4/Inkling 2/Qwen4 now preload the shipped `data/profiles/*.prof` ranking into free VRAM slots at open and copy misses directly from the mapped pack with no staging/RAM `to_vec` copy; Windows prefetch/VirtualLock and the async worker remain pending.)
+- [ ] Implement persistent CPU worker thread(s) with pinned host-mapped mailbox (`REQ`/`SKIP`/`DONE` flags): GPU writes routing ids/weights/slots and normed activation, worker computes missed experts while the GPU continues, writes weighted sum, GPU combine waits only when a layer missed; overlap across layers/streams.
+- [ ] Add adaptive CPU/GPU share from measured CPU and GPU times (same idea as RustingStrata `adjust_cpu_frac`); report CPU expert count/time and VRAM/RAM/miss stats.
+- [ ] Replace the current Inkling 2 synchronous CPU tier with the worker path (or disable it behind a flag until it beats the pure-GPU path); verify parity and target a clear decode gain.
+- [ ] Test expert-cache eviction/promotion and thread shutdown/restart under pressure so no stray worker threads remain.
+
+### Phase R9.3 — Chunked/batched prefill
+
+- [ ] Add per-engine `forward_chunk(tokens)` / `forward_rows(tokens)` APIs; default chunk sizes Gemma 4 256, Qwen4 512–1024, Inkling 2 1024–2048, auto-fit to free VRAM, env override.
+- [ ] Embedding gather, chunk RMSNorm/RoPE, dense GEMMs, causal chunk attention + KV append (SWA/full masks) implemented as batch kernels.
+- [ ] MoE prefill: compute routes for all chunk tokens on GPU, group/sort `(token, expert)` pairs, run grouped GEMM for resident experts, stage missed experts in groups (copy/compute pipeline), split some misses to CPU worker adaptively, accumulate weighted outputs.
+- [ ] Gemma 4 chunk path: FP8 dense, hybrid SWA/full attention with partial RoPE, FP8 MLP, NVFP4 experts, softcap; parity with token-by-token reference.
+- [ ] Qwen4 chunk path: GDN chunk scan, QSA indexer/attention and KV, hyper-connections, PLE/Engram n-gram gather, MoE/shared expert; verify against existing `EngineSnapshot`/token decode.
+- [ ] Inkling 2 chunk path: looped prelude/loop/coda walk, short convolutions + SWA state scan on GPU, attention on GPU, Q8 dense, NVFP4/MXFP8 experts, per-visit state; parity with token decode.
+- [ ] Wire chunked prefill into the native CLI loop (`--prefill`/chunk option already parsed) and report prefill TPS + TTFT.
+- [ ] Benchmark prefill against `bin\basalt.exe` on the same prompts; initial target ≥ 0.8× C++ prefill, then tune tiles/staging/chunk.
+
+### Phase R9.4 — Speculative decoding
+
+- [ ] Add multi-row verify (`T` up to 16/17) per model with rollback: plain KV truncates accepted length; save/restore small state snapshots for Inkling 2 conv/SWA and Qwen4 GDN/PLE where needed.
+- [ ] Implement shared pure-Rust n-gram/suffix lookup drafter (`ngram-simple`, `ngram-map-k`, `ngram-mod`, suffix) in `basalt-runtime`/CLI: CPU-only, microseconds, configurable `draft_max`, exact greedy acceptance, adaptive draft length, auto-disable when slower.
+- [ ] Qwen4 model drafter: MTP (`mtp/dense`, `mtp/experts`) first (already parsed by provider), then DFlash 2 (`dflash2`) if present; own draft KV/state; verify batch parity.
+- [ ] Inkling 2 model drafter: DSPark or DFlash 2 depending on the pack (`dspark.*` / `inkling2.dflash2.*` / `dflash2` tensors); optional draft-vocab shortlist.
+- [ ] Gemma 4 model drafter: use assistant drafter when `gemma4.assistant.draft_tokens` is present (`--spec` auto default), otherwise n-gram/suffix only.
+- [ ] Wire `--spec` in native CLI for each model, log drafts made/accepted and acceptance window, keep outputs identical for greedy verification, and auto-off if net TPS drops.
+- [ ] Benchmark decode with and without speculation; keep only paths that improve measured TPS.
+
+### Phase R9.5 — Rollout, benchmarks and documentation
+
+- [ ] Rollout order: Gemma 4 (foundation proof) → Qwen4 (largest gap + MTP) → Inkling 2 (looped/conv complexity), then new `.basalt` model packages.
+- [ ] Run the AGENTS benchmark matrix: warm-up + ≥5 measured runs, report median/p95, record commit/config/CUDA/GPU/RAM/VRAM/model/quant/context/prefill TPS/decode TPS/TTFT/cache hit ratio/SSD reads/peak memory.
+- [x] Verify greedy parity on the short probe and longer prompts; pass all workspace tests plus ignored real-pack engine/tokenizer tests (`--ignored` where applicable). (2026-12-20: `cargo test --workspace` all pass; `basalt-model-gemma4 --test engine_real --ignored` passes with `[1852, 236786, 17993, 1852]`; CLI probes for Gemma 4/Inkling 2/Qwen4 match the known reference outputs.)
+- [ ] Update `README.md`, `PLAN.MD`, `CHANGELOG.md` before commit; commit locally; push only after explicit approval.
+- [ ] Keep a short limitations/risks note (near-tie flips from fast math, pack-specific drafter availability, cache policy behavior).
+
+### R9 progress (2026-12-20, work in progress)
+
+Implemented in this pass:
+
+- [x] Gemma 4 hybrid GPU decode path (`basalt-model-gemma4/src/cuda/engine.rs`): all dense projections, RMSNorm residual, MLP gate/up/down, head projection and expert projections are queued as CUDA kernels in three stages per layer; non-linear attention/GELU/router top-k stay on the host for bit-exact parity. `BASALT_RUST_LEGACY=1` keeps the old host-orchestrated path. Bit-identical to legacy on the 16-token probe (`max/mean logit diff 0`).
+- [x] Fast exact-order SM86 kernels (`basalt-model-gemma4/src/cuda/kernels.cu`): unrolled FP8 matvec + row-scale head with shared-row `uint4` loads and branchless E4M3 conversion, unrolled NVFP4 expert gate/up/down with exact 256-thread reduction order and UE4M3 scale decode (no shared-LUT bank conflicts).
+- [x] Shipped expert-profile preload at open for Gemma 4 (`gemma4-30x128.prof`, 2375 VRAM slots), Inkling 2 (`inkling2-24x128.prof`, now 1136 slots across split pools) and Qwen4 (`qwen4exp-40x256.prof`, 1820 slots at 3072 MiB budget); misses copy directly from the mapped pack (no pinned staging copy or RAM `to_vec`).
+- [x] Inkling 2 per-layout expert pools + RAM tier: VRAM split into 1062 NVFP4 slots (4.48 MiB) and 74 MXFP8 slots (8.21 MiB) chosen by a profile-ranked fixed point instead of one 8.21 MiB max-blob stride (653 slots before), plus an optional 4 GiB RAM blob cache (`BASALT_RUST_EXPERT_RAM_MB`, default 4096) for the next-ranked profile experts. CPU expert calls fell 1645→949 and CPU time 2461→~1308 ms over the 16-token probe; outputs remain exact.
+- [x] `BASALT_RUST_PROFILE=1` per-stage timers (Gemma 4) and `basalt-cpu` exact-reduction-order NVFP4 helper kernels; opt-in `BASALT_RUST_CPU_EXPERTS=1` Gemma 4 miss path (not default: CPU GELU/reduction rounding diverges from the CUDA reference on near-ties, and the scalar exact-order kernels are currently slow; the async worker + fast AVX2 path is still R9.2).
+- [x] Gemma 4 GPU attention/KV path enabled by default (`BASALT_RUST_GPU_ATTN=0` restores the host path): `g4_rope_q` + `g4_rope_store_kv` + `g4_attention` (one warp per head, two-pass softmax, explicit non-contracted FP32 ops for parity) run in the same stage as the projections, removing the host attention loop and the second per-layer sync. Verified byte-identical logits against the host-attention path (`--diag-logits` files equal, output unchanged); short-context decode is neutral (11.1–11.5 tok/s) and long-context behavior is the next check.
+- [x] Gemma 4 chunked prefill (first structural port from C++ `src/models/gemma4/prompt.cpp`): `forward_chunk` runs up to 8 prompt rows through each layer together with batched exact-order row kernels (`g4_matvec_fp8_rows` reads each weight row once for all rows, `g4_rms_bf16_rows`/`g4_rms_add_rows`/`g4_post_norm_sum_rows`/`g4_rms_add_scalar_rows`), per-row GPU rope/KV/attention queued in order, host router/GELU and per-row expert kernels, and the head over the last row; native CLI prefill uses it. Logits are bit-identical to token-by-token `forward_token` (`max diff 0` on the 16-token probe), and a warm 64-token prefill improved **9.5→12.7 tok/s** (+34%; CLI 15-token cold prefill 5.35→6.01 tok/s). The C++ tensor-core `fp8_gemm`/`moe_fp4`/`window_gemm` kernels are not ported yet, so this is still far from C++ prefill.
+
+Measured with the release binary (RTX 3060 12GB, greedy, `--max-context 8192`, exact outputs kept):
+
+- Gemma 4 `--tokens 2 --max-new 16`: **11.49 tok/s** (was 6.29 tok/s in the R7 rebuild; C++ reference 49.4 tok/s). 16-token output `1852 236786 17993 ...` matches C++/legacy exactly. Profile still shows ~50 ms/token GPU kernels, ~10 ms host attention/GELU/router, and ~15-25 ms/token expert misses outside the preloaded 2375 slots.
+- Inkling 2 16-token prompt probe: **5.83 tok/s** (was 4.64 in the first R9 pass, 4.22 at R7), output matches C++ exactly; `cpu experts` dropped to ~1.31 s over the run after split pools + RAM cache; async CPU worker still remains.
+- Qwen4 `--tokens 1,2,3 --max-new 16`: **6.16–6.73 tok/s** across repeated runs (R7 5.74 tok/s on its probe; one contended run showed 3.65), output `4 5 6 363 ...` matches the reference prefix; host-orchestrated Qwen4 path still needs the GPU-resident rewrite.
+
+Still open / next R9 steps:
+
+- [ ] R9.1: CUDA graph capture/replay, GPU attention/KV for Gemma 4, warp/vectorized or tensor-core GEMV/GEMM (with parity gate), port hybrid/resident path to Inkling 2 and Qwen4; target Gemma 4 ≥ 20 tok/s before spec/prefill work.
+- [ ] R9.2: shared per-layout expert pools (NVFP4 vs MXFP8), pinned host RAM tier/prefetch, persistent async CPU worker thread with mailbox, adaptive CPU share, fast AVX2 exact/parity-tested CPU kernels; replace Inkling 2 synchronous CPU tier.
+- [ ] R9.3: batched/chunked prefill (`forward_rows`/`forward_chunk`) and grouped MoE prefill; CLI prefill reporting.
+- [ ] R9.4: n-gram/suffix drafter + multi-row verify/rollback, then Qwen4 MTP, Inkling 2 DSPark/DFlash2, Gemma 4 assistant drafter.
+- [ ] R9.5: full benchmark matrix (≥5 runs, median/p95, cache/peak memory), README/CHANGELOG entries, local commit (not pushed).
+
+### Model coverage first: architectures present in RustingStrata, `.basalt` packs only
+
+Rules: every model has its own parser/geometry validation, tokenizer mode, chat/tool protocol, SM86 architecture forward, optional drafter and real-pack tests (AGENTS isolation rules). Only `.basalt` pack loading is added to `basalt-rust`; no GGUF runtime path. Models listed here take priority over architectures that are not in RustingStrata; existing native packages are the first performance targets.
+
+- [x] Qwen4-Exp (`qwen4exp`) — native Rust package/tokenizer/CUDA engine already exists and matches C++; R9 performance work above.
+- [x] Gemma 4 (`gemma4`) — native Rust package/tokenizer/CUDA engine already exists and matches C++; R9 performance work above.
+- [x] Inkling 2 Mini (`inkling2`, `inkling2_loop`) — native Rust package/tokenizer/CUDA engine already exists and matches C++; R9 performance work above.
+- [ ] Qwen3 (`qwen3`, `qwen3moe`) — independent `.basalt` parser, tokenizer, protocol, architecture (`Qwen3`/MoE), drafter if pack has one, tests.
+- [ ] Qwen3-Next (`qwen3next`) — independent `.basalt` package (linear-attention/hybrid specifics verified from pack).
+- [ ] Qwen3.5 / Qwen3.6 (`qwen35`, `qwen35moe`) — independent `.basalt` package; existing CLI adapter is not a native engine.
+- [ ] Ternary Bonsai 2 (`qwen35` family, PTQ1_0/Q2_0 variants) — independent `.basalt` parser/quant handling/architecture/tests.
+- [ ] Qwen3.8-Flash-Next (`qwen4exp` family) — verify this pack revision explicitly; reuse only after checkpoint/layout verification (do not assume Qwen4 compatibility).
+- [ ] MiniCPM5-15B-A2.5B (`minicpm5_moe`) — independent `.basalt` parser/architecture; MTP optional/off per pack.
+- [ ] SenseNova-Loop (`sensenova_loop`) — independent `.basalt` parser/architecture (loop/prefill semantics).
+- [ ] Recursive Flint (`flint`) — independent `.basalt` parser/architecture.
+- [ ] GLM-5.3-Flash (`glm5-next`) — independent `.basalt` parser/architecture; existing CLI adapter is not a native engine.
+- [ ] DeepSeek-V4.1-Flash (`deepseek41`) — independent `.basalt` package (MLA/indexer/Engram/MoE/drafter per AGENTS); existing CLI adapter is not a native engine.
+- [ ] Hy4-flash (`hy_v4_flash`) — independent `.basalt` package (four-stream hyper-connections/MLA/indexer/Engram/MoE/drafter); existing CLI adapter is not a native engine.
+- [ ] Kolibri 1.1 (`kolibri1`) — independent `.basalt` parser/architecture.
+- [ ] GigaChat 4 (`gigachat4`) — independent `.basalt` parser/architecture; MTP drafter support.
+- [ ] Raon-1 mini (`raon1`) — independent `.basalt` parser/architecture.
+- [ ] For each new model: add `basalt-model-<name>` crate (parser/pack/geometry, tokenizer mode, protocol, architecture/CUDA kernels, optional drafter, `tests/engine_real.rs` parity + tokenizer parity), route native CLI generation, then extend native serve; mark only after real-pack parity passes.
+- [ ] Keep non-RustingStrata architectures (Muse Glimmer, Mistral 5, ERNIE 5.5, NemoChonk, etc.) pending until the RustingStrata-derived list above is covered or their packs arrive.
+
+### R9 execution order
+
+1. R9.0 profiling/parity harness.
+2. R9.1 resident GPU + fast kernels, proving Gemma 4 first, then porting decode-resident path to Inkling 2 and Qwen4.
+3. R9.2 expert cache + asynchronous CPU worker (replaces the current synchronous CPU tier).
+4. R9.3 chunked prefill for all 3 available packs.
+5. R9.4 speculative decoding (n-gram first, then Qwen4 MTP, Inkling 2 DSPark/DFlash2, Gemma 4 assistant drafter when present).
+6. R9.5 benchmark + docs; in parallel, add the new `.basalt` model packages from the RustingStrata-derived list as packs become available, each with its own parser/architecture/protocol/tests before moving on.
+

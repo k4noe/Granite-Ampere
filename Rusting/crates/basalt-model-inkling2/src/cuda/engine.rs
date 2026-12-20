@@ -1,6 +1,6 @@
 use super::KERNEL_SRC;
 use crate::pack::{Geometry, Inkling2Pack, TensorEntry, K_PROJ, K_PROJ_KV, K_ROW_K, K_ROW_V};
-use basalt_cuda::{Arg, Device, DeviceBuffer, Function, PinnedBuffer, Program};
+use basalt_cuda::{Arg, Device, DeviceBuffer, Function, Program};
 use basalt_quant::{f16_to_f32, Nvfp4Tail};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -15,6 +15,8 @@ pub struct CudaStats {
     pub ram_hits: u64,
     pub ssd_reads: u64,
     pub expert_loads: u64,
+    pub cpu_experts: u64,
+    pub cpu_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,8 +387,9 @@ pub struct Inkling2CudaEngine {
     msg_queries: Vec<Vec<f32>>,
     visit_kv: Vec<VisitKv>,
     expert_vram: DeviceBuffer,
-    expert_staging: PinnedBuffer,
-    expert_slot_bytes: usize,
+    expert_nv_slots: usize,
+    expert_slot_bytes_nv: usize,
+    expert_slot_bytes_mx: usize,
     expert_slots: Vec<Option<ExpertSlot>>,
     expert_map: HashMap<(i64, i64), usize>,
     expert_tick: u64,
@@ -394,6 +397,7 @@ pub struct Inkling2CudaEngine {
     expert_ram_bytes: usize,
     expert_ram: HashMap<(i64, i64), Vec<u8>>,
     expert_ram_order: VecDeque<(i64, i64)>,
+    expert_use_counts: Vec<u32>,
     stats: CudaStats,
     max_context: usize,
     pub pos: usize,
@@ -538,20 +542,153 @@ impl Inkling2CudaEngine {
         let env_mb = |k: &str, default: usize| -> usize {
             std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default)
         };
-        let max_blob = pack.experts_layout.max_blob() as usize;
-        let slot_bytes = max_blob.div_ceil(256) * 256;
+        let mut nv_len = 0usize;
+        let mut mx_len = 0usize;
+        for l in 0..g.n_layers {
+            let is_mx = pack.experts_layout.layers[l].gu_type == 46;
+            if let Ok((_, len)) = pack.expert_span(l as i64, 0) {
+                if is_mx { mx_len = mx_len.max(len); } else { nv_len = nv_len.max(len); }
+            }
+        }
+        if nv_len == 0 { nv_len = pack.experts_layout.max_blob() as usize; }
+        if mx_len == 0 { mx_len = pack.experts_layout.max_blob() as usize; }
+        let slot_nv = nv_len.div_ceil(256) * 256;
+        let slot_mx = mx_len.div_ceil(256) * 256;
         let want_vram = env_mb("BASALT_RUST_EXPERT_VRAM_MB", 5120) * 1024 * 1024;
         let reserve = env_mb("BASALT_RUST_VRAM_RESERVE_MB", 1024) * 1024 * 1024;
         let vram_budget = want_vram.min(free.saturating_sub(reserve));
-        let n_slots = (vram_budget / slot_bytes).max(1);
+        let ram_budget = env_mb("BASALT_RUST_EXPERT_RAM_MB", 4096) * 1024 * 1024;
+        let is_mx_layer = |l: i64| -> bool {
+            l >= 0 && (l as usize) < pack.experts_layout.layers.len()
+                && pack.experts_layout.layers[l as usize].gu_type == 46
+        };
+        let prof: Option<(std::path::PathBuf, Vec<(i64, i64)>)> = {
+            let mut out = None;
+            if g.n_layers == 24 && g.n_expert == 128 {
+                let mut cands: Vec<std::path::PathBuf> = Vec::new();
+                if let Ok(cwd) = std::env::current_dir() {
+                    let mut p = cwd;
+                    loop {
+                        cands.push(p.join("data").join("profiles").join("inkling2-24x128.prof"));
+                        if !p.pop() { break; }
+                    }
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut p = exe.parent().map(|x| x.to_path_buf());
+                    while let Some(d) = p {
+                        cands.push(d.join("data").join("profiles").join("inkling2-24x128.prof"));
+                        p = d.parent().map(|x| x.to_path_buf());
+                    }
+                }
+                if let Some(pp) = cands.into_iter().find(|x| x.is_file()) {
+                    if let Ok(raw) = std::fs::read(&pp) {
+                        if raw.len() >= 20 {
+                            let rd = |o: usize| u32::from_le_bytes([raw[o], raw[o+1], raw[o+2], raw[o+3]]);
+                            let nl = rd(4) as usize; let ne = rd(8) as usize; let n_ranked = rd(16) as usize;
+                            if nl == g.n_layers && ne == g.n_expert && raw.len() >= 20 + n_ranked * 4 {
+                                let mut pairs = Vec::with_capacity(n_ranked);
+                                for i in 0..n_ranked {
+                                    let o = 20 + i * 4;
+                                    let l = u16::from_le_bytes([raw[o], raw[o+1]]) as i64;
+                                    let e = u16::from_le_bytes([raw[o+2], raw[o+3]]) as i64;
+                                    pairs.push((l, e));
+                                }
+                                out = Some((pp, pairs));
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let (mut n_nv, mut n_mx) = (0usize, 0usize);
+        if let Some((_, pairs)) = &prof {
+            // Fixed point: the MXFP8 pool must cover the MX experts that appear in the
+            // top-ranked prefix (x NV slots + y MX slots); the rest of the budget is NV slots.
+            let mut y = 0usize;
+            for _ in 0..16 {
+                let cost_y = y.saturating_mul(slot_mx);
+                if cost_y > vram_budget { y = 0; break; }
+                let x = (vram_budget - cost_y) / slot_nv;
+                let n = (x + y).min(pairs.len());
+                let mx = pairs[..n].iter().filter(|&&(l, _)| is_mx_layer(l)).count();
+                if mx <= y { break; }
+                y = mx;
+            }
+            if y.saturating_mul(slot_mx) <= vram_budget {
+                n_mx = y;
+                n_nv = (vram_budget - n_mx * slot_mx) / slot_nv;
+            }
+        }
+        if n_nv + n_mx == 0 {
+            n_mx = ((vram_budget / 5) / slot_mx).max(1);
+            let rest = vram_budget.saturating_sub(n_mx * slot_mx);
+            n_nv = (rest / slot_nv).max(1);
+            if n_mx * slot_mx > vram_budget {
+                n_mx = 0;
+                n_nv = (vram_budget / slot_nv).max(1);
+            }
+        }
+        let nv_pool_bytes = n_nv * slot_nv;
+        let mx_pool_bytes = n_mx * slot_mx;
+        let n_slots = n_nv + n_mx;
         let expert_vram = device
-            .alloc(slot_bytes * n_slots)
-            .map_err(|e| format!("expert cache VRAM ({n_slots} x {slot_bytes} B): {e}"))?;
-        let expert_staging = device
-            .alloc_pinned(slot_bytes)
-            .map_err(|e| format!("expert staging pinned buffer: {e}"))?;
-        let ram_budget = env_mb("BASALT_RUST_EXPERT_RAM_MB", 2048) * 1024 * 1024;
-        let expert_slots = (0..n_slots).map(|_| None).collect();
+            .alloc((nv_pool_bytes + mx_pool_bytes).max(256))
+            .map_err(|e| format!("expert cache VRAM ({n_nv} NV + {n_mx} MX): {e}"))?;
+        let mut expert_slots: Vec<Option<ExpertSlot>> = (0..n_slots).map(|_| None).collect();
+        let mut expert_map: HashMap<(i64, i64), usize> = HashMap::new();
+        let mut expert_tick = 0u64;
+        let mut preloaded = 0usize;
+        let mut ram_map: HashMap<(i64, i64), Vec<u8>> = HashMap::new();
+        let mut ram_order: VecDeque<(i64, i64)> = VecDeque::new();
+        let mut ram_bytes = 0usize;
+        if let Some((pp, pairs)) = &prof {
+            let sec = pack.experts_bytes().map_err(|e| format!("experts preload: {e}"))?;
+            let n_ranked = pairs.len();
+            let (mut ux, mut uy) = (0usize, 0usize);
+            for (rank, &(l, e)) in pairs.iter().enumerate() {
+                if l < 0 || l >= g.n_layers as i64 || e < 0 || e >= g.n_expert as i64 { continue; }
+                let key = (l, e);
+                if expert_map.contains_key(&key) { continue; }
+                let mx = is_mx_layer(l);
+                let (slot, pool_off, slot_bytes, max_off) = if mx {
+                    if uy >= n_mx { continue; }
+                    (n_nv + uy, nv_pool_bytes + uy * slot_mx, slot_mx, mx_pool_bytes)
+                } else {
+                    if ux >= n_nv { continue; }
+                    (ux, ux * slot_nv, slot_nv, nv_pool_bytes)
+                };
+                let (off, len) = pack.expert_span(l, e)?;
+                if off + len > sec.len() || len > slot_bytes || pool_off + len > nv_pool_bytes + max_off { continue; }
+                expert_vram.copy_from_bytes_at(pool_off, &sec[off..off + len])
+                    .map_err(|er| format!("expert preload {key:?}: {er}"))?;
+                if mx { uy += 1; } else { ux += 1; }
+                let last = (n_ranked - rank) as u64;
+                expert_slots[slot] = Some(ExpertSlot { key, last });
+                expert_map.insert(key, slot);
+                preloaded += 1;
+            }
+            expert_tick = n_ranked as u64 + 1;
+            if preloaded > 0 {
+                eprintln!("inkling2: preloaded {preloaded} experts ({}/{} NV, {}/{} MX slots) from {}",
+                    ux, n_nv, uy, n_mx, pp.display());
+            }
+            if ram_budget > 0 {
+                for &(l, e) in pairs.iter() {
+                    if l < 0 || l >= g.n_layers as i64 || e < 0 || e >= g.n_expert as i64 { continue; }
+                    let key = (l, e);
+                    if expert_map.contains_key(&key) || ram_map.contains_key(&key) { continue; }
+                    let (off, len) = pack.expert_span(l, e)?;
+                    if off + len > sec.len() || ram_bytes + len > ram_budget { continue; }
+                    ram_map.insert(key, sec[off..off + len].to_vec());
+                    ram_order.push_back(key);
+                    ram_bytes += len;
+                }
+                if ram_bytes > 0 {
+                    eprintln!("inkling2: cached {} MiB of expert blobs in RAM", ram_bytes >> 20);
+                }
+            }
+        }
 
         let x_cap = 3072usize.max(e);
         let x_bufs = [
@@ -566,6 +703,7 @@ impl Inkling2CudaEngine {
         let h_buf = device.alloc(g.n_ff_exp * 4).map_err(|e| format!("h_buf: {e}"))?;
         let out_buf = device.alloc(e * 4).map_err(|e| format!("out_buf: {e}"))?;
         let kv_dim = g.n_head_kv * g.head_dim;
+        let expert_use_counts = vec![0u32; g.n_layers * g.n_expert];
         let visit_kv = g
             .visits
             .iter()
@@ -592,15 +730,17 @@ impl Inkling2CudaEngine {
             msg_queries,
             visit_kv,
             expert_vram,
-            expert_staging,
-            expert_slot_bytes: slot_bytes,
+            expert_nv_slots: n_nv,
+            expert_slot_bytes_nv: slot_nv,
+            expert_slot_bytes_mx: slot_mx,
             expert_slots,
-            expert_map: HashMap::new(),
-            expert_tick: 0,
+            expert_map,
+            expert_tick,
             expert_ram_budget: ram_budget,
-            expert_ram_bytes: 0,
-            expert_ram: HashMap::new(),
-            expert_ram_order: VecDeque::new(),
+            expert_ram_bytes: ram_bytes,
+            expert_ram: ram_map,
+            expert_ram_order: ram_order,
+            expert_use_counts,
             stats: CudaStats::default(),
             max_context,
             pos: 0,
@@ -670,12 +810,45 @@ impl Inkling2CudaEngine {
             .map_err(|e| format!("matvec_q8: {e}"))
     }
 
+    fn cache_ram_insert(&mut self, key: (i64, i64), blob: Vec<u8>) {
+        if self.expert_ram_budget == 0 || blob.len() > self.expert_ram_budget {
+            return;
+        }
+        if self.expert_ram.contains_key(&key) {
+            return;
+        }
+        self.expert_ram_bytes += blob.len();
+        self.expert_ram.insert(key, blob);
+        self.expert_ram_order.push_back(key);
+        while self.expert_ram_bytes > self.expert_ram_budget {
+            let Some(old) = self.expert_ram_order.pop_front() else { break };
+            if let Some(v) = self.expert_ram.remove(&old) {
+                self.expert_ram_bytes -= v.len();
+            }
+        }
+    }
+
+    fn expert_slot_offset(&self, slot: usize) -> usize {
+        if slot < self.expert_nv_slots {
+            slot * self.expert_slot_bytes_nv
+        } else {
+            self.expert_nv_slots * self.expert_slot_bytes_nv
+                + (slot - self.expert_nv_slots) * self.expert_slot_bytes_mx
+        }
+    }
+
     fn ensure_expert(&mut self, layer: i64, expert: i64) -> Result<(u64, Nvfp4Tail), String> {
         let key = (layer, expert);
         self.expert_tick += 1;
         let tick = self.expert_tick;
         let (off, len) = self.pack.expert_span(layer, expert)?;
         let ty = self.pack.experts_layout.layers[layer as usize].gu_type;
+        let is_mx = ty == 46;
+        let (lo_slot, hi_slot) = if is_mx {
+            (self.expert_nv_slots, self.expert_slots.len())
+        } else {
+            (0, self.expert_nv_slots)
+        };
         let (tail, blob_ptr) = {
             let sec = self.pack.experts_bytes()?;
             let blob = &sec[off..off + len];
@@ -691,16 +864,20 @@ impl Inkling2CudaEngine {
                 entry.last = tick;
             }
             self.stats.vram_hits += 1;
-            return Ok((self.expert_vram.ptr() + (slot * self.expert_slot_bytes) as u64, tail));
+            return Ok((self.expert_vram.ptr() + self.expert_slot_offset(slot) as u64, tail));
         }
-        let (slot, _evicted) = if let Some(s) = self.expert_slots.iter().position(|x| x.is_none()) {
+        let (slot, _evicted) = if let Some(s) = self.expert_slots[lo_slot..hi_slot]
+            .iter()
+            .position(|x| x.is_none())
+            .map(|i| i + lo_slot)
+        {
             (s, None::<(i64, i64)>)
         } else {
             let (s, _) = self
-                .expert_slots
+                .expert_slots[lo_slot..hi_slot]
                 .iter()
                 .enumerate()
-                .filter_map(|(i, x)| x.as_ref().map(|e| (i, e.last)))
+                .filter_map(|(i, x)| x.as_ref().map(|e| (i + lo_slot, e.last)))
                 .min_by_key(|&(_, last)| last)
                 .ok_or_else(|| "expert cache: no slots".to_string())?;
             if let Some(old) = self.expert_slots[s].as_ref() {
@@ -709,20 +886,11 @@ impl Inkling2CudaEngine {
             (s, None)
         };
         if let Some(v) = self.expert_ram.get(&key) {
-            {
-                let len = v.len().min(self.expert_staging.len_bytes());
-                let dst = self.expert_staging.as_mut_slice();
-                dst[..len].copy_from_slice(&v[..len]);
-            }
-            self.expert_vram.copy_from_bytes_at(slot * self.expert_slot_bytes, &self.expert_staging.as_slice()[..len])?;
+            self.expert_vram.copy_from_bytes_at(self.expert_slot_offset(slot), v)?;
             self.stats.ram_hits += 1;
         } else {
             let blob = unsafe { std::slice::from_raw_parts(blob_ptr as *const u8, len) };
-            {
-                let dst = self.expert_staging.as_mut_slice();
-                dst[..len].copy_from_slice(blob);
-            }
-            self.expert_vram.copy_from_bytes_at(slot * self.expert_slot_bytes, &self.expert_staging.as_slice()[..len])?;
+            self.expert_vram.copy_from_bytes_at(self.expert_slot_offset(slot), blob)?;
             self.stats.ssd_reads += 1;
             if self.expert_ram_budget > 0 && self.expert_ram_bytes + len <= self.expert_ram_budget {
                 self.expert_ram.insert(key, blob.to_vec());
@@ -739,7 +907,7 @@ impl Inkling2CudaEngine {
         self.expert_slots[slot] = Some(ExpertSlot { key, last: tick });
         self.expert_map.insert(key, slot);
         self.stats.expert_loads += 1;
-        Ok((self.expert_vram.ptr() + (slot * self.expert_slot_bytes) as u64, tail))
+        Ok((self.expert_vram.ptr() + self.expert_slot_offset(slot) as u64, tail))
     }
 
     fn controller(
@@ -1095,14 +1263,30 @@ impl Inkling2CudaEngine {
         let gate_off = 0usize;
         let up_off = ff * block_row_gu;
         let down_off = 2 * ff * block_row_gu;
-        let mut loaded = Vec::with_capacity(order.len());
-        for (&ex, &wt) in order.iter().zip(&weights) {
-            let (ptr, tail) = self.ensure_expert(l as i64, ex as i64)?;
-            loaded.push((ptr, tail, wt));
-        }
+        self.out_buf.zero()?;
         let f_gu = self.func(if is_mx { "expert_gate_up_mxfp8" } else { "expert_gate_up_softcap" })?;
         let f_dn = self.func(if is_mx { "expert_down_add_mxfp8" } else { "expert_down_add" })?;
-        for (ptr, tail, wt) in loaded {
+        let mut loaded = Vec::with_capacity(order.len());
+        let mut cpu_tasks: Vec<(usize, f32)> = Vec::new();
+        for (&ex, &wt) in order.iter().zip(&weights) {
+            let key = (l as i64, ex as i64);
+            let count = {
+                let c = &mut self.expert_use_counts[l * g.n_expert + ex];
+                *c += 1;
+                *c
+            };
+            let has = self.expert_map.contains_key(&key);
+            let free = self.expert_slots.iter().any(|x| x.is_none());
+            let promote = free || count == 2 || (count >= 4 && count % 8 == 0);
+            if has || promote {
+                let (ptr, tail) = self.ensure_expert(l as i64, ex as i64)?;
+                loaded.push((ptr, tail, wt));
+            } else {
+                cpu_tasks.push((ex, wt));
+            }
+        }
+        // Launch the GPU-resident experts first, then overlap the CPU expert tier with them.
+        for &(ptr, tail, wt) in &loaded {
             if is_mx {
                 self.device
                     .launch(
@@ -1182,8 +1366,68 @@ impl Inkling2CudaEngine {
                     .map_err(|e| format!("expert down layer {l}: {e}"))?;
             }
         }
-        self.device.sync()?;
-        let x0 = self.out_buf.to_vec_f32(e)?;
+        let mut cpu_out = vec![0.0f32; e];
+        if !cpu_tasks.is_empty() {
+            let t_cpu = std::time::Instant::now();
+            let mut gout = vec![0.0f32; ff];
+            let mut uout = vec![0.0f32; ff];
+            let mut h = vec![0.0f32; ff];
+            let mut d = vec![0.0f32; e];
+            for (ex, wt) in &cpu_tasks {
+                let key = (l as i64, *ex as i64);
+                let ex_type = self.pack.experts_layout.layers[l].gu_type;
+                let mx = ex_type == 46;
+                let (off, len) = self.pack.expert_span(l as i64, *ex as i64)?;
+                let blob: &[u8] = if let Some(v) = self.expert_ram.get(&key) {
+                    v.as_slice()
+                } else {
+                    let sec = self.pack.experts_bytes()?;
+                    &sec[off..off + len]
+                };
+                let (s_gate, s_up, s_down) = if mx {
+                    (1.0f32, 1.0f32, 1.0f32)
+                } else {
+                    let tail = Nvfp4Tail::read(blob);
+                    (tail.s_gate, tail.s_up, tail.s_down)
+                };
+                let row_gu = if mx { e / 128 * 132 } else { e / 64 * 36 };
+                let up_off_c = ff * row_gu;
+                let down_off_c = 2 * ff * row_gu;
+                if mx {
+                    basalt_cpu::mxfp8_matvec_pair(blob, 0, up_off_c, ff, e, &xh, &mut gout, &mut uout, s_gate, s_up);
+                } else {
+                    basalt_cpu::nvfp4_matvec_pair(blob, 0, up_off_c, ff, e, &xh, &mut gout, &mut uout, s_gate, s_up);
+                }
+                let cg = g.gate_softcap;
+                let cu = g.up_softcap;
+                for i in 0..ff {
+                    let gc = if cg > 0.0 { cg * (gout[i] / cg).tanh() } else { gout[i] };
+                    let uc = if cu > 0.0 { cu * (uout[i] / cu).tanh() } else { uout[i] };
+                    h[i] = gc * sigmoid(gout[i]) * uc;
+                }
+                if mx {
+                    basalt_cpu::mxfp8_matvec(blob, down_off_c, e, ff, &h, &mut d, s_down);
+                } else {
+                    basalt_cpu::nvfp4_matvec(blob, down_off_c, e, ff, &h, &mut d, s_down);
+                }
+                for i in 0..e {
+                    cpu_out[i] += *wt * d[i];
+                }
+            }
+            self.stats.cpu_experts += cpu_tasks.len() as u64;
+            self.stats.cpu_ns += t_cpu.elapsed().as_nanos() as u64;
+        }
+        let x0 = if loaded.is_empty() {
+            cpu_out
+        } else {
+            self.device.sync()?;
+            let gpu = self.out_buf.to_vec_f32(e)?;
+            let mut x = gpu;
+            for i in 0..e {
+                x[i] += cpu_out[i];
+            }
+            x
+        };
         let mut out = vec![0.0f32; e];
         {
             let vk = &self.visit_kv[visit.slot];

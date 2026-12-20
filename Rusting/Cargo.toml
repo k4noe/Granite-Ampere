@@ -4,6 +4,7 @@ members = [
     "crates/basalt-cuda",
     "crates/basalt-container",
     "crates/basalt-quant",
+    "crates/basalt-cpu",
     "crates/basalt-cli",
     "crates/basalt-model-qwen4exp",
     "crates/basalt-model-gemma4",
@@ -21,6 +22,7 @@ license = "MIT"
 [workspace.dependencies]
 basalt-container = { path = "crates/basalt-container" }
 basalt-quant = { path = "crates/basalt-quant" }
+basalt-cpu = { path = "crates/basalt-cpu" }
 basalt-cuda = { path = "crates/basalt-cuda" }
 basalt-model-qwen4exp = { path = "crates/basalt-model-qwen4exp" }
 basalt-model-gemma4 = { path = "crates/basalt-model-gemma4" }
@@ -40,6 +42,7 @@ panic = "abort"
 # dependencies optimised even though the crates themselves stay debuggable.
 [profile.dev.package."*"]
 opt-level = 3
+
 
 
 

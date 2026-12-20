@@ -141,6 +141,7 @@ pub fn generate_inkling2(o: &Options) -> i32 {
             st.vram_hits, st.ram_hits, st.ssd_reads, st.expert_loads
         ),
     );
+    log::info("basalt generate", &format!("cpu experts: {} in {:.1} ms", st.cpu_experts, st.cpu_ns as f64 / 1e6));
     0
 }
 

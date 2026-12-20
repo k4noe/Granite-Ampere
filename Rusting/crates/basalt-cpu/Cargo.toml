@@ -1,0 +1,11 @@
+[package]
+name = "basalt-cpu"
+description = "Threaded CPU expert kernels shared by the Rust model packages."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rayon = "1"
+
